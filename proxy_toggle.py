@@ -491,15 +491,12 @@ class App(tk.Tk):
         t.bind("<Configure>", _on_frame)
         canvas.bind("<Configure>", _on_canvas)
         def _on_mw(e):
+            if self.nb.index(self.nb.select()) != 0:
+                return
             canvas.yview_scroll(-1 if e.delta>0 else 1, "units")
             return "break"
-        def _bind_mw(w):
-            w.bind("<MouseWheel>", _on_mw, "+")
-            w.bind("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"), "+")
-            w.bind("<Button-5>", lambda e: canvas.yview_scroll(1, "units"), "+")
-            for c in w.winfo_children():
-                _bind_mw(c)
-        _bind_mw(t)
+        # bind_all ловит колёсико на всех виджетах
+        self.bind_all("<MouseWheel>", _on_mw, "+")
 
         # ── Status card ──
         s = self._card(t, pady_top=14)
