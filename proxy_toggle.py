@@ -325,6 +325,8 @@ class App(tk.Tk):
         self.bind("<Unmap>", self._on_minimize)
         self.bind("<Map>",   self._on_restore)
 
+        self._ensure_deps()
+
         w, h = 390, 600
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
@@ -337,6 +339,7 @@ class App(tk.Tk):
         self._ping_running = True
         self._hotkey_registered = False
         self._traffic_active = False
+        self._minimizing = False
 
         self._editing_profile_idx = None
         self._pass_visible = False
@@ -346,6 +349,20 @@ class App(tk.Tk):
         self._register_hotkey()
         if HAS_TRAY:
             threading.Thread(target=self._start_tray, daemon=True).start()
+
+    # ── Auto-install deps ─────────────────────────────────────────────────────
+    def _ensure_deps(self):
+        missing = []
+        if not HAS_PSUTIL: missing.append("psutil")
+        if not HAS_SOCKS:  missing.append("pysocks")
+        for pkg in missing:
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", pkg,
+                     "--quiet", "--disable-pip-version-check"],
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
+            except:
+                pass
 
     # ── Helpers ──────────────────────────────────────────────────────────────
     def _lbl(self, parent, text, font_size=9, bold=False, fg=None, **kw):
@@ -490,28 +507,22 @@ class App(tk.Tk):
         self._build_main_tab()
         self._build_profiles_tab()
         self._build_settings_tab()
+        self._setup_global_scroll()
 
     # ── MAIN TAB ─────────────────────────────────────────────────────────────
     def _build_main_tab(self):
         outer = self._tab_main
-        canvas = tk.Canvas(outer, bg=self.BG, highlightthickness=0)
-        sb = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=sb.set)
+        self._main_canvas = tk.Canvas(outer, bg=self.BG, highlightthickness=0)
+        sb = tk.Scrollbar(outer, orient="vertical", command=self._main_canvas.yview)
+        self._main_canvas.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        t = tk.Frame(canvas, bg=self.BG)
-        win_id = canvas.create_window((0,0), window=t, anchor="nw")
-        def _on_frame(e): canvas.configure(scrollregion=canvas.bbox("all"))
-        def _on_canvas(e): canvas.itemconfig(win_id, width=e.width)
+        self._main_canvas.pack(side="left", fill="both", expand=True)
+        t = tk.Frame(self._main_canvas, bg=self.BG)
+        win_id = self._main_canvas.create_window((0,0), window=t, anchor="nw")
+        def _on_frame(e): self._main_canvas.configure(scrollregion=self._main_canvas.bbox("all"))
+        def _on_canvas(e): self._main_canvas.itemconfig(win_id, width=e.width)
         t.bind("<Configure>", _on_frame)
-        canvas.bind("<Configure>", _on_canvas)
-        def _on_mw(e):
-            if self.nb.index(self.nb.select()) != 0:
-                return
-            canvas.yview_scroll(-1 if e.delta>0 else 1, "units")
-            return "break"
-        # bind_all ловит колёсико на всех виджетах
-        self.bind_all("<MouseWheel>", _on_mw, "+")
+        self._main_canvas.bind("<Configure>", _on_canvas)
 
         # ── Status card ──
         s = self._card(t, pady_top=14)
@@ -586,8 +597,9 @@ class App(tk.Tk):
                             highlightbackground=self.BORDER)
         hk_frame.pack(fill="x", padx=20, pady=(10, 0))
         self._hotkey_hint = tk.Label(hk_frame, text=hk_txt,
-                                     font=("Courier New", 9, "bold"),
-                                     fg=self.ACCENT, bg=self.CARD)
+                                     font=("Courier New", 8, "bold"),
+                                     fg=self.ACCENT, bg=self.CARD,
+                                     wraplength=330, justify="left")
         self._hotkey_hint.pack(pady=8)
 
         # ── Open-without-proxy shortcuts ──
@@ -901,7 +913,18 @@ class App(tk.Tk):
 
     # ── SETTINGS TAB ─────────────────────────────────────────────────────────
     def _build_settings_tab(self):
-        t = self._tab_settings
+        outer = self._tab_settings
+        self._settings_canvas = tk.Canvas(outer, bg=self.BG, highlightthickness=0)
+        sb = tk.Scrollbar(outer, orient="vertical", command=self._settings_canvas.yview)
+        self._settings_canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self._settings_canvas.pack(side="left", fill="both", expand=True)
+        t = tk.Frame(self._settings_canvas, bg=self.BG)
+        win_id = self._settings_canvas.create_window((0,0), window=t, anchor="nw")
+        def _on_frame(e): self._settings_canvas.configure(scrollregion=self._settings_canvas.bbox("all"))
+        def _on_canvas(e): self._settings_canvas.itemconfig(win_id, width=e.width)
+        t.bind("<Configure>", _on_frame)
+        self._settings_canvas.bind("<Configure>", _on_canvas)
 
         # Hotkey
         hf = self._card(t, pady_top=14)
@@ -1010,6 +1033,17 @@ class App(tk.Tk):
                        fg=self.TEXT, bg=self.CARD,
                        activebackground=self.CARD, selectcolor=self.ENTRY,
                        font=("Segoe UI", 9), bd=0, cursor="hand2").pack(anchor="w")
+
+    # ── Global scroll ─────────────────────────────────────────────────────────
+    def _setup_global_scroll(self):
+        def _on_mw(e):
+            tab = self.nb.index(self.nb.select())
+            if tab == 0 and hasattr(self, "_main_canvas"):
+                self._main_canvas.yview_scroll(-1 if e.delta>0 else 1, "units")
+            elif tab == 2 and hasattr(self, "_settings_canvas"):
+                self._settings_canvas.yview_scroll(-1 if e.delta>0 else 1, "units")
+            return "break"
+        self.bind_all("<MouseWheel>", _on_mw, "+")
 
     # ── Password toggle ──────────────────────────────────────────────────────
     def _toggle_password_visibility(self):
@@ -1548,9 +1582,13 @@ class App(tk.Tk):
 
     # ── Minimize / Restore ───────────────────────────────────────────────────
     def _on_minimize(self, _=None):
+        if self._minimizing:
+            return
+        self._minimizing = True
         if self.state() == "iconic" and not self._overlay:
             self.withdraw()
             self._build_overlay()
+        self._minimizing = False
 
     def _on_restore(self, _=None):
         if self._overlay:
