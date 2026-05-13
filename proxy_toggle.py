@@ -36,7 +36,10 @@ except ImportError:
     HAS_PSUTIL = False
 
 # ── Paths ────────────────────────────────────────────────────────────────────
-BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, 'frozen', False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR   = os.path.join(BASE_DIR, "data")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 PAC_FILE    = os.path.join(DATA_DIR, "proxy.pac")
@@ -69,26 +72,30 @@ def get_proxy_state():
 
 def set_proxy(enable, server="", proxy_type="HTTP", bypass_sites=None):
     if bypass_sites is None:
-        bypass_sites = ["journal.top-academy.ru", "top-academy.ru"]
-    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PROXY, 0, winreg.KEY_SET_VALUE)
-    if enable and server:
-        bypass = ";".join(bypass_sites) + ";<local>"
-        if proxy_type == "HTTPS":
-            proxy_val = f"https={server}"
-        elif proxy_type == "SOCKS5":
-            proxy_val = f"socks={server}"
+        bypass_sites = []
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PROXY, 0, winreg.KEY_SET_VALUE)
+        if enable and server:
+            bypass = ";".join(bypass_sites) + ";<local>"
+            if proxy_type == "HTTPS":
+                proxy_val = f"https={server}"
+            elif proxy_type == "SOCKS5":
+                proxy_val = f"socks={server}"
+            else:
+                proxy_val = server
+            winreg.SetValueEx(key, "ProxyEnable",   0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, "ProxyServer",   0, winreg.REG_SZ,    proxy_val)
+            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ,    bypass)
+            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ,    "")
         else:
-            proxy_val = server
-        winreg.SetValueEx(key, "ProxyEnable",   0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(key, "ProxyServer",   0, winreg.REG_SZ,    proxy_val)
-        winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ,    bypass)
-        winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ,    "")
-    else:
-        winreg.SetValueEx(key, "ProxyEnable",   0, winreg.REG_DWORD, 0)
-        winreg.SetValueEx(key, "ProxyServer",   0, winreg.REG_SZ,    "")
-        winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ,    "<local>")
-        winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ,    "")
-    winreg.CloseKey(key)
+            winreg.SetValueEx(key, "ProxyEnable",   0, winreg.REG_DWORD, 0)
+            winreg.SetValueEx(key, "ProxyServer",   0, winreg.REG_SZ,    "")
+            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ,    "<local>")
+            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ,    "")
+        winreg.CloseKey(key)
+    except Exception as e:
+        messagebox.showerror("Ошибка реестра", f"Не удалось изменить прокси:\n{e}")
+        return
     try:
         wi = ctypes.windll.wininet
         wi.InternetSetOptionW(0, 39, 0, 0)
@@ -107,8 +114,11 @@ def get_autostart():
 def set_autostart(enable):
     key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_RUN, 0, winreg.KEY_SET_VALUE)
     if enable:
-        bat = os.path.join(BASE_DIR, "Запустить.bat")
-        winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{bat}"')
+        if getattr(sys, 'frozen', False):
+            target = sys.executable
+        else:
+            target = os.path.join(BASE_DIR, "Запустить.bat")
+        winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{target}"')
     else:
         try: winreg.DeleteValue(key, APP_NAME)
         except: pass
@@ -156,25 +166,9 @@ def save_credential(target, username, password):
         print(f"Credential Manager error: {e}")
         return False
 
-def read_credential(target):
-    try:
-        pcred = ctypes.POINTER(CREDENTIAL)()
-        ok = ctypes.windll.advapi32.CredReadW(target, CRED_TYPE_GENERIC, 0, ctypes.byref(pcred))
-        if not ok:
-            return None, None
-        cred = pcred.contents
-        blob_size = cred.CredentialBlobSize
-        blob_data = (ctypes.c_char * blob_size).from_address(cred.CredentialBlob)
-        password = blob_data.raw.decode("utf-16-le").rstrip("\0")
-        username = cred.UserName
-        ctypes.windll.advapi32.CredFree(pcred)
-        return username, password
-    except:
-        return None, None
-
 # ── Config ───────────────────────────────────────────────────────────────────
-def _enc(s): return base64.b64encode(s.encode()).decode()
-def _dec(s):
+def _b64enc(s): return base64.b64encode(s.encode()).decode()
+def _b64dec(s):
     try: return base64.b64decode(s.encode()).decode()
     except: return s
 
@@ -187,11 +181,13 @@ DEFAULT_CONFIG = {
     "active_profile": 0,
     "profiles": [
         {"name": "Основной", "host": "", "port": "", "proxy_type": "HTTP",
-         "auth": False, "username": "", "password": ""}
+         "auth": False, "username": "", "password": "", "dns_via_proxy": False}
     ],
     "hotkey": "ctrl+shift+p",
-    "bypass_sites": ["journal.top-academy.ru", "top-academy.ru"],
+    "cycle_profile_hk": "ctrl+shift+n",
+    "bypass_sites": [],
     "traffic": {"baseline_rx": 0, "baseline_tx": 0, "session_rx": 0, "session_tx": 0},
+    "theme": "dark",
     "overlay": {
         "opacity": 0.82, "x": -1, "y": -1,
         "show_ping": True, "show_status": True, "show_server": False,
@@ -202,16 +198,20 @@ DEFAULT_CONFIG = {
 
 def load_config():
     if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            d = json.load(f)
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
+            print(f"Config corrupted, using defaults")
         for p in d.get("profiles", []):
             if p.get("_enc"):
-                p["password"] = _dec(p.get("password", ""))
+                p["password"] = _b64dec(p.get("password", ""))
             p.setdefault("proxy_type", "HTTP")
             p.setdefault("auth", False)
             p.setdefault("username", "")
             p.setdefault("password", "")
-        d.setdefault("bypass_sites", ["journal.top-academy.ru", "top-academy.ru"])
+        d.setdefault("bypass_sites", [])
         d.setdefault("traffic", {"baseline_rx": 0, "baseline_tx": 0,
                                  "session_rx": 0, "session_tx": 0})
         d.setdefault("overlay", {}).setdefault("show_traffic", True)
@@ -220,12 +220,15 @@ def load_config():
     return DEFAULT_CONFIG.copy()
 
 def save_config(cfg):
-    to_save = json.loads(json.dumps(cfg))
-    for p in to_save.get("profiles", []):
-        p["password"] = _enc(p.get("password", ""))
-        p["_enc"] = True
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(to_save, f, ensure_ascii=False, indent=2)
+    try:
+        to_save = json.loads(json.dumps(cfg))
+        for p in to_save.get("profiles", []):
+            p["password"] = _b64enc(p.get("password", ""))
+            p["_enc"] = True
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(to_save, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Save config error: {e}")
 
 # ── Ping ─────────────────────────────────────────────────────────────────────
 def measure_ping():
@@ -248,6 +251,15 @@ def measure_ping():
 
 # ── Connection test ───────────────────────────────────────────────────────────
 def test_connection(host, port, username, password, proxy_type="HTTP"):
+    # First check if proxy server is reachable at all
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(4)
+        s.connect((host, int(port)))
+        s.close()
+    except Exception as e:
+        return False, f"Сервер {host}:{port} недоступен ({str(e)[:40]})", 0
+
     if proxy_type == "SOCKS5":
         if not HAS_SOCKS:
             return False, "Установите pysocks: pip install pysocks", 0
@@ -265,29 +277,34 @@ def test_connection(host, port, username, password, proxy_type="HTTP"):
             return True, data, ms
         except Exception as e:
             socket.socket = socket._socketobject if hasattr(socket, '_socketobject') else socket.socket
-            return False, str(e)[:60], 0
+            return False, f"SOCKS5: {str(e)[:50]}", 0
 
-    scheme = "https" if proxy_type == "HTTPS" else "http"
-    for test_url, ip_pattern in [
-        ("http://ifconfig.me/ip",      r"(\d+\.\d+\.\d+\.\d+)"),
-        ("http://api.ipify.org",       r"(\d+\.\d+\.\d+\.\d+)"),
-        ("http://checkip.amazonaws.com", r"(\d+\.\d+\.\d+\.\d+)"),
+    import ssl
+    ctx = ssl._create_unverified_context()
+    https_h = urllib.request.HTTPSHandler(context=ctx)
+    p_scheme = "https" if proxy_type == "HTTPS" else "http"
+    proxy_url = f"{p_scheme}://{host}:{port}"
+    if username:
+        proxy_url = f"{p_scheme}://{username}:{password}@{host}:{port}"
+    proxy_h = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    opener = urllib.request.build_opener(proxy_h, https_h)
+
+    for test_url in [
+        "http://api.ipify.org",
+        "http://checkip.amazonaws.com",
+        "https://api.ipify.org",
     ]:
         try:
-            proxy_url = f"{scheme}://{host}:{port}"
-            if username:
-                proxy_url = f"{scheme}://{username}:{password}@{host}:{port}"
-            proxy = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-            opener = urllib.request.build_opener(proxy)
             t0 = time.time()
-            resp = opener.open(test_url, timeout=8)
+            resp = opener.open(test_url, timeout=6)
             ms = int((time.time() - t0) * 1000)
             data = resp.read().decode().strip()
-            ip = re.search(ip_pattern, data)
-            return True, ip.group(1) if ip else data[:30], ms
+            ip = re.search(r"(\d+\.\d+\.\d+\.\d+)", data)
+            if ip:
+                return True, ip.group(1), ms
         except Exception as e:
-            last_err = str(e)[:60]
-    return False, last_err, 0
+            last_err = f"{type(e).__name__}"
+    return False, last_err or "неизвестная ошибка", 0
 
 # ── Tray icon ─────────────────────────────────────────────────────────────────
 def make_tray_icon(color):
@@ -297,41 +314,57 @@ def make_tray_icon(color):
     d.ellipse([18, 18, 46, 46], fill=(15, 17, 23))
     return img
 
+# ── Themes ────────────────────────────────────────────────────────────────────
+THEMES = {
+    "dark": {
+        "bg": "#0d1117", "card": "#161b22", "border": "#30363d",
+        "green": "#2ea043", "green_lt": "#3fb950",
+        "red": "#da3633", "red_lt": "#f85149",
+        "accent": "#58a6ff", "purple": "#7c3aed",
+        "text": "#e6edf3", "muted": "#8b949e",
+        "entry": "#0d1117", "yellow": "#d29922", "edit_hl": "#1a2332",
+    },
+    "light": {
+        "bg": "#f0f2f5", "card": "#ffffff", "border": "#c0c4cc",
+        "green": "#1a7f37", "green_lt": "#2da44e",
+        "red": "#cf222e", "red_lt": "#e0483e",
+        "accent": "#0550ae", "purple": "#6f42c1",
+        "text": "#0a0a0a", "muted": "#555770",
+        "entry": "#ffffff", "yellow": "#9a6700", "edit_hl": "#ddf4ff",
+    },
+}
+
+def detect_system_theme():
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        winreg.CloseKey(key)
+        return "light" if val == 1 else "dark"
+    except:
+        return "dark"
+
 # ════════════════════════════════════════════════════════════════════════════
 #  MAIN APP
 # ════════════════════════════════════════════════════════════════════════════
 class App(tk.Tk):
-    BG       = "#0d1117"
-    CARD     = "#161b22"
-    BORDER   = "#30363d"
-    GREEN    = "#2ea043"
-    GREEN_LT = "#3fb950"
-    RED      = "#da3633"
-    RED_LT   = "#f85149"
-    ACCENT   = "#58a6ff"
-    PURPLE   = "#7c3aed"
-    TEXT     = "#e6edf3"
-    MUTED    = "#8b949e"
-    ENTRY    = "#0d1117"
-    YELLOW   = "#d29922"
-    EDIT_HL  = "#1a2332"
 
     def __init__(self):
         super().__init__()
         self.title("NetShift")
         self.resizable(False, False)
-        self.configure(bg=self.BG)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Unmap>", self._on_minimize)
         self.bind("<Map>",   self._on_restore)
 
-        self._ensure_deps()
-
-        w, h = 390, 600
+        w, h = 390, 620
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
 
         self.cfg = load_config()
+        self._load_theme()
+        self.configure(bg=self.BG)
+
         self._overlay     = None
         self._tray        = None
         self._ping_val    = tk.StringVar(value="…")
@@ -340,7 +373,9 @@ class App(tk.Tk):
         self._hotkey_registered = False
         self._traffic_active = False
         self._minimizing = False
+        self._pulse_id    = None
 
+        self._graph_win = None
         self._editing_profile_idx = None
         self._pass_visible = False
         self._build_ui()
@@ -349,20 +384,141 @@ class App(tk.Tk):
         self._register_hotkey()
         if HAS_TRAY:
             threading.Thread(target=self._start_tray, daemon=True).start()
+        self._fade_in_window()
+        self.after(1000, self._auto_test_proxy)
 
-    # ── Auto-install deps ─────────────────────────────────────────────────────
-    def _ensure_deps(self):
-        missing = []
-        if not HAS_PSUTIL: missing.append("psutil")
-        if not HAS_SOCKS:  missing.append("pysocks")
-        for pkg in missing:
-            try:
-                subprocess.check_call(
-                    [sys.executable, "-m", "pip", "install", pkg,
-                     "--quiet", "--disable-pip-version-check"],
-                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
-            except:
-                pass
+    # ── Theme ─────────────────────────────────────────────────────────────────
+    def _load_theme(self):
+        name = self.cfg.get("theme", "dark")
+        if name == "system":
+            name = detect_system_theme()
+        t = THEMES.get(name, THEMES["dark"])
+        for k, v in t.items():
+            setattr(self, k.upper(), v)
+        self._theme_name = self.cfg.get("theme", "dark")
+
+    def _on_theme_change(self):
+        name = self._theme_var.get()
+        self.cfg["theme"] = name
+        save_config(self.cfg)
+        self._load_theme()
+        self.configure(bg=self.BG)
+        self._update_header()
+        self._tab_bar.config(bg=self.CARD)
+        # Rebuild tab content
+        for frame in self._tab_frames:
+            for w in list(frame.winfo_children()):
+                w.destroy()
+        self._main_canvas = None
+        self._settings_canvas = None
+        self._build_main_tab()
+        self._build_profiles_tab()
+        self._build_settings_tab()
+        self._setup_global_scroll()
+        self._switch_tab(self._current_tab)
+        style = ttk.Style()
+        style.configure("TCombobox", fieldbackground=self.ENTRY, background=self.CARD,
+                        foreground=self.TEXT, arrowcolor=self.TEXT)
+        # Update status bar
+        self._status_bar.config(bg=self.CARD)
+        self._status_msg.config(bg=self.CARD, fg=self.MUTED)
+        self._status_bar_hl.config(bg=self.BORDER)
+        # Restore toggle/pulse
+        self._refresh_status()
+        self._flash_status(f"Тема: {name}", self.ACCENT, 3000)
+
+    # ── Pulse animation ───────────────────────────────────────────────────────
+    def _start_pulse(self):
+        self._stop_pulse()
+        self._pulse_dir = 1
+        self._pulse_val = 0
+        self._pulse_step()
+
+    def _stop_pulse(self):
+        if self._pulse_id:
+            self.after_cancel(self._pulse_id)
+            self._pulse_id = None
+        try:
+            self._dot.config(fg=self.GREEN_LT)
+        except: pass
+
+    def _pulse_step(self):
+        try:
+            self._pulse_val += self._pulse_dir * 0.12
+            if self._pulse_val >= 1.0:
+                self._pulse_val = 1.0
+                self._pulse_dir = -1
+            elif self._pulse_val <= 0.0:
+                self._pulse_val = 0.0
+                self._pulse_dir = 1
+            r1, g1, b1 = 46, 160, 67
+            r2, g2, b2 = 63, 185, 80
+            v = self._pulse_val
+            r = int(r1 + (r2 - r1) * v)
+            g = int(g1 + (g2 - g1) * v)
+            b = int(b1 + (b2 - b1) * v)
+            self._dot.config(fg=f"#{r:02x}{g:02x}{b:02x}")
+            self._pulse_id = self.after(60, self._pulse_step)
+        except: pass
+
+    # ── Header ─────────────────────────────────────────────────────────────────
+    def _build_header(self):
+        hdr = tk.Frame(self, bg=self.CARD, height=36)
+        hdr.pack(fill="x", side="top")
+        hdr.pack_propagate(False)
+        inner = tk.Frame(hdr, bg=self.CARD)
+        inner.pack(fill="both", expand=True, padx=14)
+        self._hdr_icon = tk.Label(inner, text="⬡  NetShift", font=("Segoe UI", 12, "bold"),
+                                  fg=self.ACCENT, bg=self.CARD)
+        self._hdr_icon.pack(side="left")
+        self._hdr_sub = tk.Label(inner, text="Proxy Manager", font=("Segoe UI", 8),
+                                fg=self.MUTED, bg=self.CARD)
+        self._hdr_sub.pack(side="left", padx=(10, 0), pady=(2, 0))
+        self._hdr_frame = hdr
+        self._hdr_inner = inner
+        tk.Frame(self, bg=self.BORDER, height=1).pack(fill="x")
+
+    def _update_header(self):
+        try:
+            self._hdr_frame.config(bg=self.CARD)
+            self._hdr_inner.config(bg=self.CARD)
+            self._hdr_icon.config(bg=self.CARD, fg=self.ACCENT)
+            self._hdr_sub.config(bg=self.CARD, fg=self.MUTED)
+        except: pass
+
+    # ── Custom tab bar ─────────────────────────────────────────────────────────
+    def _build_tabs(self):
+        self._tab_bar = tk.Frame(self, bg=self.CARD, height=30)
+        self._tab_bar.pack(fill="x", pady=(6, 0))
+        self._tab_bar.pack_propagate(False)
+        self._tab_frames = []
+        self._tab_btns = []
+        for i, name in enumerate(["Главная", "Профили", "Настройки"]):
+            frame = tk.Frame(self, bg=self.BG)
+            self._tab_frames.append(frame)
+            btn = tk.Button(self._tab_bar, text=name,
+                           font=("Segoe UI", 9),
+                           bg=self.CARD, fg=self.MUTED,
+                           bd=0, padx=10, pady=5,
+                           activebackground=self.BG, activeforeground=self.TEXT,
+                           cursor="hand2",
+                           command=lambda i=i: self._switch_tab(i))
+            btn.pack(side="left", fill="x", expand=True)
+            self._tab_btns.append(btn)
+        self._current_tab = 0
+        self._tab_btns[0].config(bg=self.BG, fg=self.TEXT)
+        self._tab_frames[0].pack(fill="both", expand=True)
+
+    def _switch_tab(self, idx):
+        for i, btn in enumerate(self._tab_btns):
+            btn.config(bg=self.BG if i == idx else self.CARD,
+                      fg=self.TEXT if i == idx else self.MUTED)
+        for i, frame in enumerate(self._tab_frames):
+            if i == idx:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+        self._current_tab = idx
 
     # ── Helpers ──────────────────────────────────────────────────────────────
     def _lbl(self, parent, text, font_size=9, bold=False, fg=None, **kw):
@@ -470,48 +626,74 @@ class App(tk.Tk):
         inner.pack(fill="x", padx=16, pady=10)
         return inner
 
-    def _sep(self, parent):
-        tk.Frame(parent, bg=self.BORDER, height=1).pack(fill="x", padx=20, pady=(10, 0))
-
     # ── Build UI ─────────────────────────────────────────────────────────────
     def _build_ui(self):
         # ── Header
-        hdr = tk.Frame(self, bg=self.BG)
-        hdr.pack(fill="x", padx=20, pady=(16, 0))
-        tk.Label(hdr, text="⬡  NetShift", font=("Courier New", 14, "bold"),
-                 fg=self.ACCENT, bg=self.BG).pack(side="left")
-        tk.Label(hdr, text="Proxy Manager", font=("Courier New", 8),
-                 fg=self.MUTED, bg=self.BG).pack(side="left", padx=(10, 0), pady=(3, 0))
-
-        # ── Notebook (tabs)
+        self._build_header()
+        # ── Tab bar
+        self._build_tabs()
+        # ── Combobox style
         style = ttk.Style()
         style.theme_use("default")
-        style.configure("TNotebook", background=self.BG, borderwidth=0)
-        style.configure("TNotebook.Tab", background=self.CARD, foreground=self.MUTED,
-                        font=("Segoe UI", 9), padding=[16, 6], borderwidth=0)
-        style.map("TNotebook.Tab",
-                  background=[("selected", self.BG)],
-                  foreground=[("selected", self.TEXT)])
-
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=0, pady=(12, 0))
-
-        self._tab_main     = tk.Frame(self.nb, bg=self.BG)
-        self._tab_profiles = tk.Frame(self.nb, bg=self.BG)
-        self._tab_settings = tk.Frame(self.nb, bg=self.BG)
-
-        self.nb.add(self._tab_main,     text="  Главная  ")
-        self.nb.add(self._tab_profiles, text="  Профили  ")
-        self.nb.add(self._tab_settings, text="  Настройки  ")
-
+        style.configure("TCombobox", fieldbackground=self.ENTRY, background=self.CARD,
+                        foreground=self.TEXT, arrowcolor=self.TEXT, selectbackground=self.ACCENT)
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", self.ENTRY)],
+                  foreground=[("readonly", self.TEXT)])
         self._build_main_tab()
         self._build_profiles_tab()
         self._build_settings_tab()
         self._setup_global_scroll()
 
+        # ── Status bar ──
+        self._status_bar = tk.Frame(self, bg=self.CARD, height=24)
+        self._status_bar.pack(fill="x", side="bottom")
+        self._status_msg = tk.Label(self._status_bar, text="", font=("Segoe UI", 8),
+                                     fg=self.MUTED, bg=self.CARD)
+        self._status_msg.pack(side="left", padx=10)
+        self._status_bar_hl = tk.Frame(self._status_bar, bg=self.BORDER, height=1)
+        self._status_bar_hl.pack(fill="x", side="top")
+
+    def _draw_round_btn(self, on):
+        try:
+            self._pwr_canvas.delete("all")
+            bg = self.GREEN if on else self.RED
+            txt = "ВКЛ" if on else "ВЫКЛ"
+            x, y, r = 60, 60, 52
+            self._pwr_canvas.create_oval(x-r, y-r, x+r, y+r, fill=bg, outline="", width=0)
+            self._pwr_canvas.create_text(x, y, text=txt, fill="#ffffff",
+                                          font=("Segoe UI", 18, "bold"))
+        except: pass
+
+    def _show_spinner(self):
+        self._spinner_canvas.pack(pady=(0, 4))
+        self._spinner_angle = 0
+        self._spinner_running = True
+        self._spin_step()
+
+    def _hide_spinner(self):
+        self._spinner_running = False
+        self._spinner_canvas.pack_forget()
+
+    def _spin_step(self):
+        if not self._spinner_running: return
+        try:
+            self._spinner_canvas.delete("all")
+            self._spinner_angle = (self._spinner_angle + 30) % 360
+            x, y, r = 10, 10, 7
+            self._spinner_canvas.create_arc(x-r, y-r, x+r, y+r,
+                                             start=self._spinner_angle, extent=240,
+                                             outline=self.ACCENT, width=2.5, style="arc")
+            self._spinner_canvas.after(60, self._spin_step)
+        except: pass
+
+    def _flash_status(self, msg, fg=None, duration=3000):
+        self._status_msg.config(text=msg, fg=fg or self.MUTED)
+        self.after(duration, lambda: self._status_msg.config(text=""))
+
     # ── MAIN TAB ─────────────────────────────────────────────────────────────
     def _build_main_tab(self):
-        outer = self._tab_main
+        outer = self._tab_frames[0]
         self._main_canvas = tk.Canvas(outer, bg=self.BG, highlightthickness=0)
         sb = tk.Scrollbar(outer, orient="vertical", command=self._main_canvas.yview)
         self._main_canvas.configure(yscrollcommand=sb.set)
@@ -526,17 +708,17 @@ class App(tk.Tk):
 
         # ── Status card ──
         s = self._card(t, pady_top=14)
-        tk.Label(s, text="СТАТУС", font=("Courier New", 8),
+        tk.Label(s, text="СТАТУС", font=("Segoe UI", 8, "bold"),
                  fg=self.MUTED, bg=self.CARD).pack(anchor="w")
         row = tk.Frame(s, bg=self.CARD); row.pack(fill="x", pady=(8,0))
         self._dot = tk.Label(row, text="●", font=("Arial", 22),
                              bg=self.CARD, fg=self.RED_LT)
         self._dot.pack(side="left")
         self._status_lbl = tk.Label(row, text="ОТКЛЮЧЁН",
-                                    font=("Courier New", 16, "bold"),
+                                    font=("Segoe UI", 16, "bold"),
                                     fg=self.RED_LT, bg=self.CARD)
         self._status_lbl.pack(side="left", padx=(8, 0))
-        self._server_lbl = tk.Label(s, text="", font=("Courier New", 9),
+        self._server_lbl = tk.Label(s, text="", font=("Segoe UI", 9),
                                     fg=self.MUTED, bg=self.CARD)
         self._server_lbl.pack(anchor="w", pady=(4,0))
 
@@ -545,7 +727,7 @@ class App(tk.Tk):
         tk.Label(pr, text="Пинг:", font=("Courier New", 9),
                  fg=self.MUTED, bg=self.CARD).pack(side="left")
         self._ping_lbl = tk.Label(pr, textvariable=self._ping_val,
-                                  font=("Courier New", 9, "bold"),
+                                  font=("Segoe UI", 9, "bold"),
                                   fg=self.ACCENT, bg=self.CARD)
         self._ping_lbl.pack(side="left", padx=(8, 0))
 
@@ -556,24 +738,20 @@ class App(tk.Tk):
         prow = tk.Frame(ap, bg=self.CARD); prow.pack(fill="x", pady=(8, 0))
         self._profile_var = tk.StringVar()
         self._profile_combo = ttk.Combobox(prow, textvariable=self._profile_var,
-                                            state="readonly", font=("Courier New", 10))
+                                            state="readonly", font=("Segoe UI", 10))
         self._profile_combo.pack(side="left", fill="x", expand=True)
-        self._profile_combo.bind("<<ComboboxSelected>>", self._on_profile_change)
         self._btn(prow, "Применить", self._apply_profile,
                   bg=self.PURPLE, fg="#fff", pady=4).pack(side="left", padx=(8, 0))
         self._update_profile_combo()
 
-        # ── Toggle button ──
-        self._toggle_btn = tk.Button(
-            t, text="ВКЛЮЧИТЬ ПРОКСИ",
-            font=("Courier New", 13, "bold"),
-            bg=self.GREEN, fg="#0d1117",
-            activebackground=self.GREEN_LT, activeforeground="#0d1117",
-            relief="flat", bd=0, cursor="hand2",
-            command=self._toggle_proxy
-        )
-        self._toggle_btn.pack(fill="x", padx=20, pady=(16, 0), ipady=14)
-        self._add_hover_effect(self._toggle_btn, self.GREEN)
+        # ── Round toggle button ──
+        pwr_frame = tk.Frame(t, bg=self.BG)
+        pwr_frame.pack(pady=(18, 0))
+        self._pwr_canvas = tk.Canvas(pwr_frame, width=120, height=120,
+                                      bg=self.BG, highlightthickness=0, cursor="hand2")
+        self._pwr_canvas.pack()
+        self._pwr_canvas.bind("<Button-1>", lambda e: self._toggle_proxy())
+        self._draw_round_btn(False)
 
         # ── Test connection ──
         test_row = tk.Frame(t, bg=self.BG); test_row.pack(fill="x", padx=20, pady=(10, 0))
@@ -582,25 +760,18 @@ class App(tk.Tk):
                                    bg=self.CARD, fg=self.ACCENT,
                                    font_size=9, pady=9)
         self._test_btn.pack(fill="x")
-        self._test_lbl = tk.Label(t, text="", font=("Courier New", 8),
-                                  fg=self.MUTED, bg=self.BG)
+        self._test_lbl = tk.Label(t, text="", font=("Segoe UI", 8),
+                                  fg=self.MUTED, bg=self.BG, wraplength=340, justify="left")
         self._test_lbl.pack(pady=(4, 0))
+        self._spinner_canvas = tk.Canvas(t, width=20, height=20,
+                                          bg=self.BG, highlightthickness=0)
+        self._spinner_canvas.pack(pady=(0, 4))
+        self._spinner_canvas.pack_forget()
 
         # ── Traffic button ──
         tr_row = tk.Frame(t, bg=self.BG); tr_row.pack(fill="x", padx=20, pady=(10, 0))
         self._btn(tr_row, "📊  Статистика трафика", self._show_traffic,
                   bg=self.CARD, fg=self.GREEN_LT, font_size=9, pady=9).pack(fill="x")
-
-        # ── Hotkey hint ──
-        hk_txt = self._hotkey_hint_text()
-        hk_frame = tk.Frame(t, bg=self.CARD, highlightthickness=1,
-                            highlightbackground=self.BORDER)
-        hk_frame.pack(fill="x", padx=20, pady=(10, 0))
-        self._hotkey_hint = tk.Label(hk_frame, text=hk_txt,
-                                     font=("Courier New", 8, "bold"),
-                                     fg=self.ACCENT, bg=self.CARD,
-                                     wraplength=330, justify="left")
-        self._hotkey_hint.pack(pady=8)
 
         # ── Open-without-proxy shortcuts ──
         sc = self._card(t, pady_top=10)
@@ -611,9 +782,7 @@ class App(tk.Tk):
                  font=("Courier New", 8), fg=self.MUTED, bg=self.CARD,
                  justify="left").pack(anchor="w", pady=(4, 8))
 
-        self._shortcuts = self.cfg.get("shortcuts", [
-            {"name": "Журнал", "url": "https://journal.top-academy.ru"}
-        ])
+        self._shortcuts = self.cfg.get("shortcuts", [])
         self._sc_frame = tk.Frame(sc, bg=self.CARD)
         self._sc_frame.pack(fill="x")
         self._rebuild_shortcuts()
@@ -688,9 +857,6 @@ class App(tk.Tk):
         for s in self.cfg.get("bypass_sites", []):
             self._bypass_lb.insert(tk.END, s)
 
-    def _on_bypass_select(self, _=None):
-        pass
-
     def _add_bypass(self):
         site = self._bypass_var.get().strip()
         if not site:
@@ -744,6 +910,7 @@ class App(tk.Tk):
             bl = self.cfg["traffic"]
             self.cfg["traffic"]["session_rx"] = max(0, rx - bl["baseline_rx"])
             self.cfg["traffic"]["session_tx"] = max(0, tx - bl["baseline_tx"])
+        self._record_traffic()
         if self._overlay:
             self._sync_overlay_traffic()
         self.after(3000, self._update_traffic)
@@ -763,25 +930,142 @@ class App(tk.Tk):
             messagebox.showinfo("Статистика",
                 "Установите psutil для отслеживания трафика:\npip install psutil")
             return
+        if hasattr(self, "_graph_win") and self._graph_win:
+            try:
+                if self._graph_win.winfo_exists():
+                    self._graph_win.lift()
+                    return
+            except tk.TclError:
+                self._graph_win = None
+        self._graph_win = tk.Toplevel(self)
+        self._graph_win.title("📊 Статистика трафика")
+        self._graph_win.configure(bg=self.BG)
+        self._graph_win.geometry("580x360")
+        self._graph_win.resizable(False, False)
+        self._graph_win.transient(self)
+        self._graph_win.protocol("WM_DELETE_WINDOW", self._close_graph)
+
+        self._graph_rx = []
+        self._graph_tx = []
+        self._graph_running = True
+
+        # Legend + info bar at top
+        top = tk.Frame(self._graph_win, bg=self.CARD)
+        top.pack(fill="x")
+        leg = tk.Frame(top, bg=self.CARD)
+        leg.pack(pady=6)
+        tk.Canvas(leg, width=16, height=3, bg=self.GREEN_LT, highlightthickness=0).pack(side="left", padx=4)
+        tk.Label(leg, text="Принято", font=("Segoe UI", 8), fg=self.MUTED, bg=self.CARD).pack(side="left", padx=(0, 16))
+        tk.Canvas(leg, width=16, height=3, bg=self.ACCENT, highlightthickness=0).pack(side="left", padx=4)
+        tk.Label(leg, text="Отправлено", font=("Segoe UI", 8), fg=self.MUTED, bg=self.CARD).pack(side="left")
+
+        # Graph canvas
+        self._graph_cv = tk.Canvas(self._graph_win, bg=self.ENTRY, highlightthickness=0)
+        self._graph_cv.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+
+        # Info bar
+        info = tk.Frame(self._graph_win, bg=self.CARD)
+        info.pack(fill="x")
+        self._graph_info = tk.Label(info, text="", font=("Segoe UI", 9),
+                                    fg=self.TEXT, bg=self.CARD)
+        self._graph_info.pack(pady=6)
+
+        self._graph_cv.bind("<Configure>", lambda e: self._redraw_graph())
+        self._redraw_graph()
+
+    def _close_graph(self):
+        self._graph_running = False
+        try: self._graph_win.destroy()
+        except: pass
+        self._graph_win = None
+
+    def _redraw_graph(self):
+        if not hasattr(self, "_graph_cv") or not self._graph_cv.winfo_exists():
+            return
+        self._graph_cv.delete("all")
+        cw = self._graph_cv.winfo_width() or 560
+        ch = self._graph_cv.winfo_height() or 280
+        pad_l, pad_r, pad_t, pad_b = 50, 16, 16, 24
+        gw = cw - pad_l - pad_r
+        gh = ch - pad_t - pad_b
+
+        # Collect data
+        rx_data = self._graph_rx[-80:]
+        tx_data = self._graph_tx[-80:]
+        n = len(rx_data)
+
+        # Find max
+        all_vals = rx_data + tx_data
+        if not all_vals:
+            all_vals = [1]
+        mx = max(all_vals)
+        if mx == 0: mx = 1
+        # Round up to nice number
+        mx = 10 ** (len(str(int(mx))) - 1) * (int(mx / 10 ** (len(str(int(mx))) - 1)) + 1) if mx >= 10 else 1
+
+        def y_px(v):
+            return pad_t + gh - int(v / mx * gh) if gh > 0 else pad_t
+
+        # Grid
+        for i in range(5):
+            y = pad_t + gh * i // 4
+            self._graph_cv.create_line(pad_l, y, cw - pad_r, y, fill=self.BORDER, width=1)
+            val = mx - mx * i // 4
+            self._graph_cv.create_text(pad_l - 6, y, text=self._format_bytes(val),
+                                        font=("Segoe UI", 7), fill=self.MUTED, anchor="e")
+
+        # X labels
+        if n > 1:
+            for i in range(0, n, max(1, n // 6)):
+                secs = (n - 1 - i) * 3
+                label = "сейчас" if secs == 0 else f"-{secs}с"
+                x = pad_l + gw * i // max(1, n - 1)
+                self._graph_cv.create_text(x, ch - pad_b + 10, text=label,
+                                            font=("Segoe UI", 7), fill=self.MUTED)
+
+        # Plot lines
+        for data, color in [(rx_data, self.GREEN_LT), (tx_data, self.ACCENT)]:
+            if len(data) < 2:
+                continue
+            pts = []
+            for i, v in enumerate(data):
+                x = pad_l + gw * i // max(1, n - 1)
+                y = y_px(v)
+                pts.extend([x, y])
+            self._graph_cv.create_line(*pts, fill=color, width=2, smooth=True)
+
+        # Info text
+        if rx_data:
+            crx = self._graph_rx[-1] if self._graph_rx else 0
+            ctx = self._graph_tx[-1] if self._graph_tx else 0
+            p = self._active_profile()
+            pname = p.get("name", "—") if p else "—"
+            dur_s = len(self._graph_rx) * 3
+            dur = f"{dur_s//60}м {dur_s%60}с"
+            self._graph_info.config(
+                text=f" {pname}  |  ▼ {self._format_bytes(crx)}  |  ▲ {self._format_bytes(ctx)}  |  сессия {dur}")
+
+        # Schedule next update
+        if self._graph_running:
+            self.after(3000, self._redraw_graph)
+
+    def _record_traffic(self):
+        if not hasattr(self, "_graph_rx"):
+            return
         t = self.cfg["traffic"]
-        rx = t.get("session_rx", 0)
-        tx = t.get("session_tx", 0)
-        msg = (
-            f"Получено: {self._format_bytes(rx)}\n"
-            f"Отправлено: {self._format_bytes(tx)}\n"
-            f"Всего: {self._format_bytes(rx + tx)}"
-        )
-        p = self._active_profile()
-        pname = p.get("name", "—") if p else "—"
-        messagebox.showinfo(f"📊 Статистика сессии — {pname}", msg)
+        self._graph_rx.append(t.get("session_rx", 0))
+        self._graph_tx.append(t.get("session_tx", 0))
+        if len(self._graph_rx) > 120:
+            self._graph_rx.pop(0)
+            self._graph_tx.pop(0)
 
     # ── PROFILES TAB ─────────────────────────────────────────────────────────
     def _build_profiles_tab(self):
-        t = self._tab_profiles
+        t = self._tab_frames[1]
 
         # Profile list
         lf = self._card(t, pady_top=14)
-        self._profiles_header = tk.Label(lf, text="ПРОФИЛИ", font=("Segoe UI", 7, "bold"),
+        self._profiles_header = tk.Label(lf, text="ПРОФИЛИ", font=("Segoe UI", 8, "bold"),
                                          fg=self.MUTED, bg=self.CARD)
         self._profiles_header.pack(anchor="w")
 
@@ -807,8 +1091,8 @@ class App(tk.Tk):
 
         # Profile editor
         ef = self._card(t, pady_top=10)
-        self._editor_label = tk.Label(ef, text="РЕДАКТОР ПРОФИЛЯ", font=("Segoe UI", 7, "bold"),
-                                      fg=self.MUTED, bg=self.CARD)
+        self._editor_label = tk.Label(ef, text="РЕДАКТОР ПРОФИЛЯ", font=("Segoe UI", 8, "bold"),
+                                       fg=self.MUTED, bg=self.CARD)
         self._editor_label.pack(anchor="w")
 
         # Editing indicator
@@ -826,6 +1110,7 @@ class App(tk.Tk):
         self._pe_pass  = tk.StringVar()
         self._pe_type  = tk.StringVar(value="HTTP")
         self._pe_auth  = tk.BooleanVar(value=False)
+        self._pe_dns   = tk.BooleanVar(value=False)
 
         # Proxy type
         tk.Label(eg, text="Тип прокси", font=("Segoe UI", 9),
@@ -834,6 +1119,7 @@ class App(tk.Tk):
                                    values=PROXY_TYPES, state="readonly",
                                    font=("Courier New", 10), width=8)
         type_combo.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=3)
+        type_combo.bind("<<ComboboxSelected>>", self._toggle_dns_field)
 
         # Name
         tk.Label(eg, text="Название", font=("Segoe UI", 9),
@@ -859,9 +1145,18 @@ class App(tk.Tk):
                                         font=("Segoe UI", 9), bd=0, cursor="hand2")
         self._auth_cb.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
+        # DNS via proxy checkbox (hidden by default, shown on SOCKS5)
+        self._dns_cb = tk.Checkbutton(eg, text="DNS через прокси",
+                                       variable=self._pe_dns,
+                                       fg=self.TEXT, bg=self.CARD,
+                                       activebackground=self.CARD, selectcolor=self.ENTRY,
+                                       font=("Segoe UI", 9), bd=0, cursor="hand2")
+        self._dns_cb.grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        self._dns_cb.grid_remove()
+
         # Auth fields frame (hidden by default)
         self._auth_frame = tk.Frame(eg, bg=self.CARD)
-        self._auth_frame.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._auth_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self._auth_frame.columnconfigure(1, weight=1)
 
         tk.Label(self._auth_frame, text="Логин", font=("Segoe UI", 9),
@@ -913,7 +1208,7 @@ class App(tk.Tk):
 
     # ── SETTINGS TAB ─────────────────────────────────────────────────────────
     def _build_settings_tab(self):
-        outer = self._tab_settings
+        outer = self._tab_frames[2]
         self._settings_canvas = tk.Canvas(outer, bg=self.BG, highlightthickness=0)
         sb = tk.Scrollbar(outer, orient="vertical", command=self._settings_canvas.yview)
         self._settings_canvas.configure(yscrollcommand=sb.set)
@@ -928,7 +1223,7 @@ class App(tk.Tk):
 
         # Hotkey
         hf = self._card(t, pady_top=14)
-        tk.Label(hf, text="ГОРЯЧАЯ КЛАВИША", font=("Segoe UI", 7, "bold"),
+        tk.Label(hf, text="ГОРЯЧАЯ КЛАВИША", font=("Segoe UI", 8, "bold"),
                  fg=self.MUTED, bg=self.CARD).pack(anchor="w")
         hr = tk.Frame(hf, bg=self.CARD); hr.pack(fill="x", pady=(8, 0))
         self._hk_var = tk.StringVar(value=self.cfg.get("hotkey", "ctrl+shift+p"))
@@ -939,9 +1234,22 @@ class App(tk.Tk):
         tk.Label(hf, text="Формат: ctrl+shift+p  /  alt+F9  /  ctrl+alt+x",
                  font=("Segoe UI", 7), fg=self.MUTED, bg=self.CARD).pack(anchor="w", pady=(4, 0))
 
+        # Profile cycle hotkey
+        pf = self._card(t, pady_top=10)
+        tk.Label(pf, text="ПЕРЕКЛЮЧЕНИЕ ПРОФИЛЕЙ", font=("Segoe UI", 8, "bold"),
+                 fg=self.MUTED, bg=self.CARD).pack(anchor="w")
+        pr = tk.Frame(pf, bg=self.CARD); pr.pack(fill="x", pady=(8, 0))
+        self._cycle_hk_var = tk.StringVar(value=self.cfg.get("cycle_profile_hk", "ctrl+shift+n"))
+        hk_entry = self._entry(pr, self._cycle_hk_var)
+        hk_entry.pack(side="left", fill="x", expand=True)
+        self._btn(pr, "Применить", self._apply_cycle_hk,
+                  bg=self.PURPLE, fg="#fff", pady=4).pack(side="left", padx=(8, 0))
+        tk.Label(pf, text="Переключает на следующий профиль и включает прокси",
+                 font=("Segoe UI", 7), fg=self.MUTED, bg=self.CARD).pack(anchor="w", pady=(4, 0))
+
         # Autostart
         af = self._card(t, pady_top=10)
-        tk.Label(af, text="АВТОЗАПУСК", font=("Segoe UI", 7, "bold"),
+        tk.Label(af, text="АВТОЗАПУСК", font=("Segoe UI", 8, "bold"),
                  fg=self.MUTED, bg=self.CARD).pack(anchor="w")
         arow = tk.Frame(af, bg=self.CARD); arow.pack(fill="x", pady=(8, 0))
         self._autostart_var = tk.BooleanVar(value=get_autostart())
@@ -955,7 +1263,7 @@ class App(tk.Tk):
 
         # Overlay settings
         of = self._card(t, pady_top=10)
-        tk.Label(of, text="ВИДЖЕТ (ОВЕРЛЕЙ)", font=("Segoe UI", 7, "bold"),
+        tk.Label(of, text="ВИДЖЕТ (ОВЕРЛЕЙ)", font=("Segoe UI", 8, "bold"),
                  fg=self.MUTED, bg=self.CARD).pack(anchor="w")
 
         ov_cfg = self.cfg.get("overlay", DEFAULT_CONFIG["overlay"])
@@ -992,13 +1300,28 @@ class App(tk.Tk):
         self._btn(of, "Сохранить настройки виджета", self._save_overlay_settings,
                   bg=self.ACCENT, fg="#0d1117", pady=6).pack(fill="x", pady=(10, 0))
 
+        # Theme selector
+        tf = self._card(t, pady_top=10)
+        tk.Label(tf, text="ТЕМА ОФОРМЛЕНИЯ", font=("Segoe UI", 8, "bold"),
+                 fg=self.MUTED, bg=self.CARD).pack(anchor="w")
+        tr = tk.Frame(tf, bg=self.CARD); tr.pack(fill="x", pady=(8, 0))
+        self._theme_var = tk.StringVar(value=self._theme_name)
+        theme_combo = ttk.Combobox(tr, textvariable=self._theme_var,
+                                    values=["dark", "light", "system"],
+                                    state="readonly", font=("Courier New", 10), width=12)
+        theme_combo.pack(side="left")
+        self._btn(tr, "Применить", self._on_theme_change,
+                  bg=self.PURPLE, fg="#fff", pady=4).pack(side="left", padx=(8, 0))
+        tk.Label(tf, text="dark — тёмная  |  light — светлая  |  system — системная",
+                 font=("Segoe UI", 7), fg=self.MUTED, bg=self.CARD).pack(anchor="w", pady=(4, 0))
+
         # Bypass list
         bf = self._card(t, pady_top=10)
-        tk.Label(bf, text="СПИСОК ОБХОДА ПРОКСИ", font=("Segoe UI", 7, "bold"),
+        tk.Label(bf, text="СПИСОК ОБХОДА ПРОКСИ", font=("Segoe UI", 8, "bold"),
                  fg=self.MUTED, bg=self.CARD).pack(anchor="w")
         tk.Label(bf, text="Сайты из этого списка открываются напрямую, без прокси.",
                  font=("Segoe UI", 8), fg=self.MUTED, bg=self.CARD,
-                 justify="left").pack(anchor="w", pady=(4, 6))
+                 wraplength=300, justify="left").pack(anchor="w", pady=(4, 6))
 
         bypass_frame = tk.Frame(bf, bg=self.CARD)
         bypass_frame.pack(fill="x")
@@ -1009,7 +1332,6 @@ class App(tk.Tk):
                                       highlightthickness=1,
                                       highlightbackground=self.BORDER)
         self._bypass_lb.pack(fill="x")
-        self._bypass_lb.bind("<<ListboxSelect>>", self._on_bypass_select)
         self._reload_bypass()
 
         bypass_row = tk.Frame(bf, bg=self.CARD)
@@ -1026,6 +1348,8 @@ class App(tk.Tk):
 
         # Window always on top
         wf = self._card(t, pady_top=10)
+        tk.Label(wf, text="ОКНО", font=("Segoe UI", 8, "bold"),
+                 fg=self.MUTED, bg=self.CARD).pack(anchor="w")
         self._topmost_var = tk.BooleanVar(value=False)
         tk.Checkbutton(wf, text="Окно всегда поверх других",
                        variable=self._topmost_var,
@@ -1037,7 +1361,7 @@ class App(tk.Tk):
     # ── Global scroll ─────────────────────────────────────────────────────────
     def _setup_global_scroll(self):
         def _on_mw(e):
-            tab = self.nb.index(self.nb.select())
+            tab = self._current_tab
             if tab == 0 and hasattr(self, "_main_canvas"):
                 self._main_canvas.yview_scroll(-1 if e.delta>0 else 1, "units")
             elif tab == 2 and hasattr(self, "_settings_canvas"):
@@ -1061,6 +1385,12 @@ class App(tk.Tk):
         else:
             self._auth_frame.grid_remove()
 
+    def _toggle_dns_field(self, _=None):
+        if self._pe_type.get() == "SOCKS5":
+            self._dns_cb.grid()
+        else:
+            self._dns_cb.grid_remove()
+
     # ── Profile logic ─────────────────────────────────────────────────────────
     def _reload_plist(self):
         self._plist.delete(0, tk.END)
@@ -1076,9 +1406,6 @@ class App(tk.Tk):
         idx = self.cfg.get("active_profile", 0)
         if names:
             self._profile_combo.current(min(idx, len(names)-1))
-
-    def _on_profile_change(self, _=None):
-        pass
 
     def _apply_profile(self):
         idx = self._profile_combo.current()
@@ -1099,7 +1426,9 @@ class App(tk.Tk):
             self._pe_pass.set("")
             self._pe_type.set("HTTP")
             self._pe_auth.set(False)
+            self._pe_dns.set(False)
             self._auth_frame.grid_remove()
+            self._dns_cb.grid_remove()
             return
         i = sel[0]
         self._editing_profile_idx = i
@@ -1111,6 +1440,8 @@ class App(tk.Tk):
         self._pe_pass.set(p.get("password", ""))
         self._pe_type.set(p.get("proxy_type", "HTTP"))
         self._pe_auth.set(p.get("auth", False))
+        self._pe_dns.set(p.get("dns_via_proxy", False))
+        self._toggle_dns_field()
         if self._pe_auth.get():
             self._auth_frame.grid()
         else:
@@ -1190,6 +1521,7 @@ class App(tk.Tk):
             "auth":    self._pe_auth.get(),
             "username": self._pe_user.get().strip() if self._pe_auth.get() else "",
             "password": self._pe_pass.get() if self._pe_auth.get() else "",
+            "dns_via_proxy": self._pe_dns.get(),
         }
         save_config(self.cfg)
         self._reload_plist()
@@ -1248,9 +1580,13 @@ class App(tk.Tk):
         )
         if not path: return
         data = {
-            "profiles": self.cfg.get("profiles", []),
+            "profiles": json.loads(json.dumps(self.cfg.get("profiles", []))),
             "exported": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        for p in data["profiles"]:
+            if p.get("password"):
+                p["password"] = _b64enc(p["password"])
+                p["_enc"] = True
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1274,6 +1610,9 @@ class App(tk.Tk):
             # Merge with existing (append)
             existing_count = len(self.cfg.get("profiles", []))
             for p in imported:
+                pw = p.get("password", "")
+                if p.get("_enc"):
+                    pw = _b64dec(pw)
                 p_copy = {
                     "name": p.get("name", "Импорт"),
                     "host": p.get("host", ""),
@@ -1281,7 +1620,7 @@ class App(tk.Tk):
                     "proxy_type": p.get("proxy_type", "HTTP"),
                     "auth": p.get("auth", False),
                     "username": p.get("username", ""),
-                    "password": p.get("password", ""),
+                    "password": pw,
                 }
                 self.cfg["profiles"].append(p_copy)
             save_config(self.cfg)
@@ -1309,30 +1648,147 @@ class App(tk.Tk):
         enabled, _ = get_proxy_state()
         ptype = p.get("proxy_type", "HTTP")
         new_state = not enabled
+        dns_proxy = p.get("dns_via_proxy", False) and ptype == "SOCKS5" and HAS_SOCKS
         set_proxy(new_state, f"{host}:{port}", ptype, self.cfg.get("bypass_sites"))
         if new_state:
+            if dns_proxy:
+                self._patch_socket(host, port, p.get("username",""), p.get("password",""))
             self._start_traffic_tracking()
         else:
+            self._restore_socket()
             self._stop_traffic_tracking()
         self._refresh_status()
         self._sync_tray()
 
+    def _patch_socket(self, host, port, username="", password=""):
+        try:
+            socks.set_default_proxy(socks.SOCKS5, host, int(port),
+                                    username=username or None,
+                                    password=password or None)
+            self._original_socket = socket.socket
+            socket.socket = socks.socksocket
+        except Exception:
+            pass
+
+    def _restore_socket(self):
+        if hasattr(self, "_original_socket") and self._original_socket:
+            try:
+                socket.socket = self._original_socket
+            except Exception:
+                pass
+            self._original_socket = None
+
+    def _auto_test_proxy(self):
+        p = self._active_profile()
+        host, port = p.get("host","").strip(), p.get("port","").strip()
+        if not host or not port:
+            return
+        enabled, _ = get_proxy_state()
+        if not enabled:
+            return
+        def _run():
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(3)
+                s.connect((host, int(port)))
+                s.close()
+                ok = True
+                msg = ""
+            except Exception as e:
+                ok = False
+                msg = str(e)
+            def _upd():
+                if not ok:
+                    pname = p.get("name", "—")
+                    ptype = p.get("proxy_type", "HTTP")
+                    self._show_notification(
+                        title="Прокси недоступен",
+                        msg=msg,
+                        proxy=f"{pname}  [{ptype}]  {host}:{port}"
+                    )
+            self.after(500, _upd)
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _show_notification(self, title, msg, proxy):
+        for w in self.winfo_children():
+            if isinstance(w, tk.Toplevel) and getattr(w, "_notif", False):
+                w.destroy()
+        win = tk.Toplevel(self)
+        win._notif = True
+        win.overrideredirect(True)
+        win.configure(bg=self.BG)
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+
+        self.update_idletasks()
+        x = self.winfo_x() + self.winfo_width() + 8
+        y = self.winfo_y()
+        scr_w = self.winfo_screenwidth()
+        if x + 340 > scr_w:
+            x = self.winfo_x() + self.winfo_width() - 340
+            y = self.winfo_y() + self.winfo_height() + 4
+
+        win.geometry(f"340x180+{x}+{y}")
+
+        # Card frame
+        card = tk.Frame(win, bg=self.CARD, highlightbackground=self.RED_LT, highlightthickness=1)
+        card.pack(fill="both", expand=True)
+
+        # Header
+        hdr = tk.Frame(card, bg=self.RED, height=32)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+        tk.Label(hdr, text="✕  " + title, font=("Segoe UI", 10, "bold"),
+                 fg="#fff", bg=self.RED).pack(side="left", padx=10)
+        close_btn = tk.Label(hdr, text="✕", font=("Segoe UI", 10, "bold"),
+                             fg="#fff", bg=self.RED, cursor="hand2")
+        close_btn.pack(side="right", padx=8)
+        close_btn.bind("<Button-1>", lambda e: win.destroy())
+
+        # Body
+        body = tk.Frame(card, bg=self.CARD, padx=12, pady=10)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(body, text=proxy, font=("Segoe UI", 8),
+                 fg=self.MUTED, bg=self.CARD, anchor="w").pack(fill="x")
+        tk.Label(body, text=msg, font=("Segoe UI", 9),
+                 fg=self.TEXT, bg=self.CARD, anchor="w", wraplength=300,
+                 justify="left").pack(fill="both", expand=True, pady=(6, 0))
+
+        btn_row = tk.Frame(card, bg=self.CARD)
+        btn_row.pack(fill="x", padx=10, pady=(0, 8))
+        tk.Button(btn_row, text="Понятно", font=("Segoe UI", 9),
+                  bg=self.ACCENT, fg="#fff", relief="flat", bd=0,
+                  padx=16, pady=4, cursor="hand2",
+                  command=win.destroy).pack(side="right")
+
+        self._notif_win = win
+        self._notif_dismiss = win.after(10000, win.destroy)
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+
+    def _dismiss_notification(self):
+        if hasattr(self, "_notif_dismiss") and self._notif_dismiss:
+            try: self.after_cancel(self._notif_dismiss)
+            except: pass
+            self._notif_dismiss = None
+        if hasattr(self, "_notif_win") and self._notif_win:
+            try: self._notif_win.destroy()
+            except: pass
+            self._notif_win = None
+
     def _refresh_status(self):
         enabled, server = get_proxy_state()
         if enabled:
-            self._dot.config(fg=self.GREEN_LT)
+            self._start_pulse()
             self._status_lbl.config(text="ВКЛЮЧЁН", fg=self.GREEN_LT)
             self._server_lbl.config(text=f"→  {server}")
-            self._toggle_btn.config(text="ВЫКЛЮЧИТЬ ПРОКСИ",
-                                    bg=self.RED, activebackground=self.RED_LT)
-            self._add_hover_effect(self._toggle_btn, self.RED)
+            self._draw_round_btn(True)
         else:
+            self._stop_pulse()
             self._dot.config(fg=self.RED_LT)
             self._status_lbl.config(text="ОТКЛЮЧЁН", fg=self.RED_LT)
             self._server_lbl.config(text="")
-            self._toggle_btn.config(text="ВКЛЮЧИТЬ ПРОКСИ",
-                                    bg=self.GREEN, activebackground=self.GREEN_LT)
-            self._add_hover_effect(self._toggle_btn, self.GREEN)
+            self._draw_round_btn(False)
         if self._overlay:
             self._sync_overlay_status()
 
@@ -1343,39 +1799,36 @@ class App(tk.Tk):
         if not host or not port:
             messagebox.showerror("Ошибка", "Хост или порт не указаны в активном профиле.")
             return
-        self._test_lbl.config(text="⏳  Проверяю соединение…", fg=self.MUTED)
+        enabled, _ = get_proxy_state()
+        proxy_on = " [ПРОКСИ ВКЛЮЧЁН]" if enabled else ""
+        self._test_lbl.config(text=f"⏳  Проверяю…{proxy_on}", fg=self.MUTED)
         self._test_btn.config(state="disabled")
+        self._show_spinner()
         def _run():
-            ok, ip, ms = test_connection(host, port, p.get("username",""), p.get("password",""),
-                                          p.get("proxy_type", "HTTP"))
+            ok, msg, ms = test_connection(host, port, p.get("username",""), p.get("password",""),
+                                           p.get("proxy_type", "HTTP"))
             def _upd():
                 self._test_btn.config(state="normal")
+                self._hide_spinner()
                 if ok:
                     self._test_lbl.config(
-                        text=f"✓  Соединение работает  •  IP: {ip}  •  {ms} мс",
-                        fg=self.GREEN_LT)
+                        text=f"✓  {msg}  •  {ms} мс", fg=self.GREEN_LT)
                 else:
-                    self._test_lbl.config(text=f"✕  Ошибка: {ip}", fg=self.RED_LT)
+                    self._test_lbl.config(text=f"✕  {msg}", fg=self.RED_LT)
             self.after(0, _upd)
         threading.Thread(target=_run, daemon=True).start()
 
     # ── Hotkey ───────────────────────────────────────────────────────────────
-    def _hotkey_hint_text(self):
-        hk = self.cfg.get("hotkey", "ctrl+shift+p").upper()
-        txt = f"⌨ {hk} — вкл/выкл"
-        profiles = self.cfg.get("profiles", [])
-        for i, p in enumerate(profiles[:9]):
-            txt += f"  |  {PROXY_HOTKEYS[i].upper()} — {p['name']}"
-        return txt
-
     def _register_hotkey(self):
         if not HAS_KB: return
         if self._hotkey_registered:
             try: kb.unhook_all_hotkeys()
             except: pass
         hk = self.cfg.get("hotkey", "ctrl+shift+p")
+        cycle_hk = self.cfg.get("cycle_profile_hk", "ctrl+shift+n")
         try:
             kb.add_hotkey(hk, lambda: self.after(0, self._toggle_proxy))
+            kb.add_hotkey(cycle_hk, lambda: self.after(0, self._cycle_profile))
             profiles = self.cfg.get("profiles", [])
             for i, p in enumerate(profiles[:9]):
                 idx = i
@@ -1384,6 +1837,17 @@ class App(tk.Tk):
             self._hotkey_registered = True
         except Exception as e:
             print(f"Hotkey error: {e}")
+
+    def _cycle_profile(self):
+        profiles = self.cfg.get("profiles", [])
+        if not profiles: return
+        cur = self.cfg.get("active_profile", 0)
+        nxt = (cur + 1) % len(profiles)
+        self.cfg["active_profile"] = nxt
+        save_config(self.cfg)
+        self._reload_plist()
+        self._update_profile_combo()
+        self._toggle_proxy()
 
     def _quick_switch(self, idx):
         if idx >= len(self.cfg.get("profiles", [])):
@@ -1400,8 +1864,15 @@ class App(tk.Tk):
         self.cfg["hotkey"] = hk
         save_config(self.cfg)
         self._register_hotkey()
-        self._hotkey_hint.config(text=self._hotkey_hint_text())
         messagebox.showinfo("Готово", f"Горячая клавиша установлена:\n{hk.upper()}")
+
+    def _apply_cycle_hk(self):
+        hk = self._cycle_hk_var.get().strip().lower()
+        if not hk: return
+        self.cfg["cycle_profile_hk"] = hk
+        save_config(self.cfg)
+        self._register_hotkey()
+        messagebox.showinfo("Готово", f"Клавиша переключения профилей:\n{hk.upper()}")
 
     # ── Autostart ────────────────────────────────────────────────────────────
     def _toggle_autostart(self):
@@ -1432,7 +1903,8 @@ class App(tk.Tk):
         ov = tk.Toplevel(self)
         ov.overrideredirect(True)
         ov.attributes("-topmost", True)
-        ov.attributes("-alpha", ov_cfg.get("opacity", 0.82))
+        target_alpha = ov_cfg.get("opacity", 0.82)
+        ov.attributes("-alpha", 0.0)
         bg = ov_cfg.get("bg_color", "#0a0c12")
         ov.configure(bg=bg)
 
@@ -1465,9 +1937,11 @@ class App(tk.Tk):
                        activebackground=self.ACCENT, font=("Segoe UI", 9))
         menu.add_command(label="⚙  Настройки виджета",
                          command=lambda: [self._on_overlay_dblclick(),
-                                          self.nb.select(2)])
+                                          self._switch_tab(2)])
         menu.add_separator()
         menu.add_command(label="✕  Закрыть виджет", command=self._destroy_overlay)
+        menu.add_separator()
+        menu.add_command(label="⏻  Выйти", command=self._on_quit)
         ov.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
 
         ring = tk.Frame(ov, bg="#2a2d3e", highlightthickness=0)
@@ -1528,7 +2002,25 @@ class App(tk.Tk):
         self._sync_overlay_status()
         self._schedule_overlay_refresh()
         threading.Thread(target=self._force_ping_update, daemon=True).start()
+        # Fade in overlay
+        self._fade_in_overlay(ov, target_alpha)
         return ov
+
+    def _fade_in_overlay(self, ov, target, step=0):
+        try:
+            a = min(step * 0.1, target)
+            ov.attributes("-alpha", a)
+            if a < target:
+                ov.after(30, lambda: self._fade_in_overlay(ov, target, step+1))
+        except: pass
+
+    def _fade_in_window(self, step=0):
+        try:
+            a = min(step * 0.12, 1.0)
+            self.attributes("-alpha", a)
+            if a < 1.0:
+                self.after(20, lambda: self._fade_in_window(step+1))
+        except: pass
 
     def _sync_overlay_status(self):
         if not self._overlay: return
@@ -1585,10 +2077,12 @@ class App(tk.Tk):
         if self._minimizing:
             return
         self._minimizing = True
-        if self.state() == "iconic" and not self._overlay:
-            self.withdraw()
-            self._build_overlay()
-        self._minimizing = False
+        try:
+            if self.state() == "iconic" and not self._overlay:
+                self.withdraw()
+                self._build_overlay()
+        finally:
+            self._minimizing = False
 
     def _on_restore(self, _=None):
         if self._overlay:
@@ -1633,25 +2127,28 @@ class App(tk.Tk):
     # ── Tray ─────────────────────────────────────────────────────────────────
     def _start_tray(self):
         if not HAS_TRAY: return
-        def _toggle_action(icon, item):
-            self.after(0, self._toggle_proxy)
-        def _show_action(icon, item):
-            self.after(0, self._on_overlay_dblclick)
-        def _quit_action(icon, item):
-            icon.stop()
-            self.after(0, self._on_close)
+        try:
+            def _toggle_action(icon, item):
+                self.after(0, self._toggle_proxy)
+            def _show_action(icon, item):
+                self.after(0, self._on_overlay_dblclick)
+            def _quit_action(icon, item):
+                icon.stop()
+                self.after(0, self._on_quit)
 
-        img = make_tray_icon((88, 166, 255))
-        self._tray = pystray.Icon(
-            APP_NAME, img, APP_NAME,
-            menu=pystray.Menu(
-                pystray.MenuItem("Показать", _show_action, default=True),
-                pystray.MenuItem("Вкл/Выкл прокси", _toggle_action),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("Выйти", _quit_action),
+            img = make_tray_icon((88, 166, 255))
+            self._tray = pystray.Icon(
+                APP_NAME, img, APP_NAME,
+                menu=pystray.Menu(
+                    pystray.MenuItem("Показать", _show_action, default=True),
+                    pystray.MenuItem("Вкл/Выкл прокси", _toggle_action),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("Выйти", _quit_action),
+                )
             )
-        )
-        self._tray.run()
+            self._tray.run()
+        except Exception as e:
+            print(f"Tray error: {e}")
 
     def _sync_tray(self):
         if not HAS_TRAY or not self._tray: return
@@ -1660,8 +2157,13 @@ class App(tk.Tk):
         try: self._tray.icon = make_tray_icon(color)
         except: pass
 
-    # ── Close ─────────────────────────────────────────────────────────────────
+    # ── Close / Quit ─────────────────────────────────────────────────────────
     def _on_close(self):
+        self._destroy_overlay()
+        self._dismiss_notification()
+        self.withdraw()
+
+    def _on_quit(self):
         self._ping_running = False
         self._destroy_overlay()
         if self._tray:

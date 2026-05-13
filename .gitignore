@@ -1,9 +1,27 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
 *.pyo
-*.exe
+*.pyd
+
+# Build
+*.spec
 dist/
 build/
-*.spec
-.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Project specific
+*.exe
+*.log
+
+# User config (contains credentials)
 data/config.json
