@@ -23,6 +23,12 @@ try:
 except ImportError:
     HAS_KB = False
 
+try:
+    import socks
+    HAS_SOCKS = True
+except ImportError:
+    HAS_SOCKS = False
+
 # ── Paths ────────────────────────────────────────────────────────────────────
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR   = os.path.join(BASE_DIR, "data")
@@ -60,12 +66,18 @@ BYPASS_SITES = [
     "top-academy.ru",
 ]
 
-def set_proxy(enable, server=""):
+def set_proxy(enable, server="", proxy_type="HTTP"):
     key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PROXY, 0, winreg.KEY_SET_VALUE)
     if enable and server:
         bypass = ";".join(BYPASS_SITES) + ";<local>"
+        if proxy_type == "HTTPS":
+            proxy_val = f"https={server}"
+        elif proxy_type == "SOCKS5":
+            proxy_val = f"socks={server}"
+        else:
+            proxy_val = server
         winreg.SetValueEx(key, "ProxyEnable",   0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(key, "ProxyServer",   0, winreg.REG_SZ,    server)
+        winreg.SetValueEx(key, "ProxyServer",   0, winreg.REG_SZ,    proxy_val)
         winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ,    bypass)
         winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ,    "")
     else:
@@ -163,10 +175,13 @@ def _dec(s):
     try: return base64.b64decode(s.encode()).decode()
     except: return s
 
+PROXY_TYPES = ["HTTP", "HTTPS", "SOCKS5"]
+
 DEFAULT_CONFIG = {
     "active_profile": 0,
     "profiles": [
-        {"name": "Основной", "host": "", "port": "", "username": "", "password": ""}
+        {"name": "Основной", "host": "", "port": "", "proxy_type": "HTTP",
+         "auth": False, "username": "", "password": ""}
     ],
     "hotkey": "ctrl+shift+p",
     "overlay": {
@@ -183,6 +198,10 @@ def load_config():
         for p in d.get("profiles", []):
             if p.get("_enc"):
                 p["password"] = _dec(p.get("password", ""))
+            p.setdefault("proxy_type", "HTTP")
+            p.setdefault("auth", False)
+            p.setdefault("username", "")
+            p.setdefault("password", "")
         return d
     return DEFAULT_CONFIG.copy()
 
@@ -214,16 +233,36 @@ def measure_ping():
     return None
 
 # ── Connection test ───────────────────────────────────────────────────────────
-def test_connection(host, port, username, password):
+def test_connection(host, port, username, password, proxy_type="HTTP"):
+    if proxy_type == "SOCKS5":
+        if not HAS_SOCKS:
+            return False, "Установите pysocks: pip install pysocks", 0
+        try:
+            import socket
+            socks.set_default_proxy(socks.SOCKS5, host, int(port),
+                                    username=username or None,
+                                    password=password or None)
+            socket.socket = socks.socksocket
+            t0 = time.time()
+            resp = urllib.request.urlopen("http://api.ipify.org", timeout=8)
+            ms = int((time.time() - t0) * 1000)
+            data = resp.read().decode().strip()
+            socket.socket = socket._socketobject if hasattr(socket, '_socketobject') else socket.socket
+            return True, data, ms
+        except Exception as e:
+            socket.socket = socket._socketobject if hasattr(socket, '_socketobject') else socket.socket
+            return False, str(e)[:60], 0
+
+    scheme = "https" if proxy_type == "HTTPS" else "http"
     for test_url, ip_pattern in [
         ("http://ifconfig.me/ip",      r"(\d+\.\d+\.\d+\.\d+)"),
         ("http://api.ipify.org",       r"(\d+\.\d+\.\d+\.\d+)"),
         ("http://checkip.amazonaws.com", r"(\d+\.\d+\.\d+\.\d+)"),
     ]:
         try:
-            proxy_url = f"http://{host}:{port}"
+            proxy_url = f"{scheme}://{host}:{port}"
             if username:
-                proxy_url = f"http://{username}:{password}@{host}:{port}"
+                proxy_url = f"{scheme}://{username}:{password}@{host}:{port}"
             proxy = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
             opener = urllib.request.build_opener(proxy)
             t0 = time.time()
@@ -663,36 +702,69 @@ class App(tk.Tk):
         self._pe_port  = tk.StringVar()
         self._pe_user  = tk.StringVar()
         self._pe_pass  = tk.StringVar()
+        self._pe_type  = tk.StringVar(value="HTTP")
+        self._pe_auth  = tk.BooleanVar(value=False)
 
-        fields = [("Название", self._pe_name), ("Хост", self._pe_host),
-                  ("Порт", self._pe_port), ("Логин", self._pe_user)]
-        for i, (label, var) in enumerate(fields):
-            tk.Label(eg, text=label, font=("Segoe UI", 9),
-                     fg=self.TEXT, bg=self.CARD).grid(row=i, column=0, sticky="w", pady=3)
-            e = self._entry(eg, var)
-            e.grid(row=i, column=1, sticky="ew", padx=(10, 0), pady=3)
+        # Proxy type
+        tk.Label(eg, text="Тип прокси", font=("Segoe UI", 9),
+                 fg=self.TEXT, bg=self.CARD).grid(row=0, column=0, sticky="w", pady=3)
+        type_combo = ttk.Combobox(eg, textvariable=self._pe_type,
+                                   values=PROXY_TYPES, state="readonly",
+                                   font=("Courier New", 10), width=8)
+        type_combo.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=3)
 
-        # Password row
-        tk.Label(eg, text="Пароль", font=("Segoe UI", 9),
-                 fg=self.TEXT, bg=self.CARD).grid(row=4, column=0, sticky="w", pady=3)
-        pass_row = tk.Frame(eg, bg=self.CARD); pass_row.grid(row=4, column=1, sticky="ew", padx=(10,0), pady=3)
+        # Name
+        tk.Label(eg, text="Название", font=("Segoe UI", 9),
+                 fg=self.TEXT, bg=self.CARD).grid(row=1, column=0, sticky="w", pady=3)
+        self._entry(eg, self._pe_name).grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=3)
+
+        # Host
+        tk.Label(eg, text="Хост", font=("Segoe UI", 9),
+                 fg=self.TEXT, bg=self.CARD).grid(row=2, column=0, sticky="w", pady=3)
+        self._entry(eg, self._pe_host).grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=3)
+
+        # Port
+        tk.Label(eg, text="Порт", font=("Segoe UI", 9),
+                 fg=self.TEXT, bg=self.CARD).grid(row=3, column=0, sticky="w", pady=3)
+        self._entry(eg, self._pe_port).grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=3)
+
+        # Auth checkbox
+        self._auth_cb = tk.Checkbutton(eg, text="Требуется авторизация",
+                                        variable=self._pe_auth,
+                                        command=self._toggle_auth_fields,
+                                        fg=self.TEXT, bg=self.CARD,
+                                        activebackground=self.CARD, selectcolor=self.ENTRY,
+                                        font=("Segoe UI", 9), bd=0, cursor="hand2")
+        self._auth_cb.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        # Auth fields frame (hidden by default)
+        self._auth_frame = tk.Frame(eg, bg=self.CARD)
+        self._auth_frame.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._auth_frame.columnconfigure(1, weight=1)
+
+        tk.Label(self._auth_frame, text="Логин", font=("Segoe UI", 9),
+                 fg=self.TEXT, bg=self.CARD).grid(row=0, column=0, sticky="w", pady=3)
+        self._entry(self._auth_frame, self._pe_user).grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=3)
+        self._copy_btn(self._auth_frame, self._pe_user).grid(row=0, column=2, padx=(4, 0), pady=3)
+
+        tk.Label(self._auth_frame, text="Пароль", font=("Segoe UI", 9),
+                 fg=self.TEXT, bg=self.CARD).grid(row=1, column=0, sticky="w", pady=3)
+        pass_row = tk.Frame(self._auth_frame, bg=self.CARD)
+        pass_row.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=3)
         pass_row.columnconfigure(0, weight=1)
         self._pe_pass_entry = self._entry(pass_row, self._pe_pass, show="●")
         self._pe_pass_entry.grid(row=0, column=0, sticky="ew")
 
-        # Password toggle button
         self._pass_toggle_btn = tk.Button(pass_row, text="👁", font=("Segoe UI", 9),
                                           bg=self.BORDER, fg=self.MUTED,
                                           activebackground=self.ACCENT, activeforeground="#fff",
                                           relief="flat", bd=0, padx=8, pady=4, cursor="hand2",
                                           command=self._toggle_password_visibility)
         self._pass_toggle_btn.grid(row=0, column=1, padx=(4, 0))
-
-        # Copy password button
         self._copy_btn(pass_row, self._pe_pass).grid(row=0, column=2, padx=(4, 0))
 
-        # Copy login button
-        self._copy_btn(eg, self._pe_user).grid(row=3, column=2, sticky="w", padx=(4, 0), pady=3)
+        # Start hidden
+        self._auth_frame.grid_remove()
 
         save_row = tk.Frame(ef, bg=self.CARD); save_row.pack(fill="x", pady=(10, 0))
         self._btn(save_row, "💾  Сохранить профиль", self._save_profile,
@@ -803,13 +875,20 @@ class App(tk.Tk):
             self._pe_pass_entry.config(show="●")
             self._pass_toggle_btn.config(text="👁")
 
+    def _toggle_auth_fields(self):
+        if self._pe_auth.get():
+            self._auth_frame.grid()
+        else:
+            self._auth_frame.grid_remove()
+
     # ── Profile logic ─────────────────────────────────────────────────────────
     def _reload_plist(self):
         self._plist.delete(0, tk.END)
         active = self.cfg.get("active_profile", 0)
         for i, p in enumerate(self.cfg.get("profiles", [])):
             prefix = "▶ " if i == active else "   "
-            self._plist.insert(tk.END, f"{prefix}{p['name']}")
+            ptype = p.get("proxy_type", "HTTP")
+            self._plist.insert(tk.END, f"{prefix}{p['name']}  [{ptype}]")
 
     def _update_profile_combo(self):
         names = [p["name"] for p in self.cfg.get("profiles", [])]
@@ -838,6 +917,9 @@ class App(tk.Tk):
             self._pe_port.set("")
             self._pe_user.set("")
             self._pe_pass.set("")
+            self._pe_type.set("HTTP")
+            self._pe_auth.set(False)
+            self._auth_frame.grid_remove()
             return
         i = sel[0]
         self._editing_profile_idx = i
@@ -847,6 +929,12 @@ class App(tk.Tk):
         self._pe_port.set(p.get("port", ""))
         self._pe_user.set(p.get("username", ""))
         self._pe_pass.set(p.get("password", ""))
+        self._pe_type.set(p.get("proxy_type", "HTTP"))
+        self._pe_auth.set(p.get("auth", False))
+        if self._pe_auth.get():
+            self._auth_frame.grid()
+        else:
+            self._auth_frame.grid_remove()
 
         # Show editing indicator
         is_active = i == self.cfg.get("active_profile", 0)
@@ -865,7 +953,8 @@ class App(tk.Tk):
     def _add_profile(self):
         self.cfg["profiles"].append(
             {"name": f"Профиль {len(self.cfg['profiles'])+1}",
-             "host": "", "port": "", "username": "", "password": ""})
+             "host": "", "port": "", "proxy_type": "HTTP",
+             "auth": False, "username": "", "password": ""})
         save_config(self.cfg)
         self._reload_plist()
         self._update_profile_combo()
@@ -917,8 +1006,10 @@ class App(tk.Tk):
             "name":     self._pe_name.get().strip() or f"Профиль {i+1}",
             "host":     self._pe_host.get().strip(),
             "port":     self._pe_port.get().strip(),
-            "username": self._pe_user.get().strip(),
-            "password": self._pe_pass.get(),
+            "proxy_type": self._pe_type.get(),
+            "auth":    self._pe_auth.get(),
+            "username": self._pe_user.get().strip() if self._pe_auth.get() else "",
+            "password": self._pe_pass.get() if self._pe_auth.get() else "",
         }
         save_config(self.cfg)
         self._reload_plist()
@@ -930,13 +1021,20 @@ class App(tk.Tk):
         port = self._pe_port.get().strip()
         user = self._pe_user.get().strip()
         pwd  = self._pe_pass.get()
+        scheme = self._pe_type.get().lower()
+        if scheme == "socks5":
+            scheme = "socks5"
+        elif scheme == "https":
+            scheme = "https"
+        else:
+            scheme = "http"
         if not host or not port:
             messagebox.showwarning("Предупреждение", "Хост и порт должны быть заполнены.")
             return
         if user and pwd:
-            proxy_str = f"http://{user}:{pwd}@{host}:{port}"
+            proxy_str = f"{scheme}://{user}:{pwd}@{host}:{port}"
         else:
-            proxy_str = f"http://{host}:{port}"
+            proxy_str = f"{scheme}://{host}:{port}"
         self.clipboard_clear()
         self.clipboard_append(proxy_str)
         self._quick_copy_btn.config(text="✓  Скопировано!")
@@ -1000,6 +1098,8 @@ class App(tk.Tk):
                     "name": p.get("name", "Импорт"),
                     "host": p.get("host", ""),
                     "port": p.get("port", ""),
+                    "proxy_type": p.get("proxy_type", "HTTP"),
+                    "auth": p.get("auth", False),
                     "username": p.get("username", ""),
                     "password": p.get("password", ""),
                 }
@@ -1027,7 +1127,8 @@ class App(tk.Tk):
             messagebox.showerror("Ошибка", "В активном профиле не указан хост или порт.\nПерейдите во вкладку «Профили».")
             return
         enabled, _ = get_proxy_state()
-        set_proxy(not enabled, f"{host}:{port}")
+        ptype = p.get("proxy_type", "HTTP")
+        set_proxy(not enabled, f"{host}:{port}", ptype)
         self._refresh_status()
         self._sync_tray()
 
@@ -1060,7 +1161,8 @@ class App(tk.Tk):
         self._test_lbl.config(text="⏳  Проверяю соединение…", fg=self.MUTED)
         self._test_btn.config(state="disabled")
         def _run():
-            ok, ip, ms = test_connection(host, port, p.get("username",""), p.get("password",""))
+            ok, ip, ms = test_connection(host, port, p.get("username",""), p.get("password",""),
+                                          p.get("proxy_type", "HTTP"))
             def _upd():
                 self._test_btn.config(state="normal")
                 if ok:
