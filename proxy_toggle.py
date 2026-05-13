@@ -7,7 +7,7 @@ Requires: pip install pystray pillow keyboard
 import tkinter as tk
 from tkinter import ttk, messagebox, colorchooser, filedialog
 import winreg, json, os, base64, ctypes, sys, time
-import subprocess, threading, re, urllib.request, urllib.error
+import subprocess, threading, re, urllib.request, urllib.error, socket
 
 # ── Try optional deps ────────────────────────────────────────────────────────
 try:
@@ -28,6 +28,12 @@ try:
     HAS_SOCKS = True
 except ImportError:
     HAS_SOCKS = False
+
+try:
+    import psutil
+    HAS_PSUTIL = True
+except ImportError:
+    HAS_PSUTIL = False
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
@@ -61,15 +67,12 @@ def get_proxy_state():
         return bool(enabled), server
     except: return False, ""
 
-BYPASS_SITES = [
-    "journal.top-academy.ru",
-    "top-academy.ru",
-]
-
-def set_proxy(enable, server="", proxy_type="HTTP"):
+def set_proxy(enable, server="", proxy_type="HTTP", bypass_sites=None):
+    if bypass_sites is None:
+        bypass_sites = ["journal.top-academy.ru", "top-academy.ru"]
     key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PROXY, 0, winreg.KEY_SET_VALUE)
     if enable and server:
-        bypass = ";".join(BYPASS_SITES) + ";<local>"
+        bypass = ";".join(bypass_sites) + ";<local>"
         if proxy_type == "HTTPS":
             proxy_val = f"https={server}"
         elif proxy_type == "SOCKS5":
@@ -176,6 +179,9 @@ def _dec(s):
     except: return s
 
 PROXY_TYPES = ["HTTP", "HTTPS", "SOCKS5"]
+PROXY_HOTKEYS = ["ctrl+shift+1", "ctrl+shift+2", "ctrl+shift+3",
+                 "ctrl+shift+4", "ctrl+shift+5", "ctrl+shift+6",
+                 "ctrl+shift+7", "ctrl+shift+8", "ctrl+shift+9"]
 
 DEFAULT_CONFIG = {
     "active_profile": 0,
@@ -184,9 +190,12 @@ DEFAULT_CONFIG = {
          "auth": False, "username": "", "password": ""}
     ],
     "hotkey": "ctrl+shift+p",
+    "bypass_sites": ["journal.top-academy.ru", "top-academy.ru"],
+    "traffic": {"baseline_rx": 0, "baseline_tx": 0, "session_rx": 0, "session_tx": 0},
     "overlay": {
         "opacity": 0.82, "x": -1, "y": -1,
         "show_ping": True, "show_status": True, "show_server": False,
+        "show_traffic": True, "show_profile": True,
         "bg_color": "#0a0c12", "text_color": "#e2e8f0"
     }
 }
@@ -202,6 +211,11 @@ def load_config():
             p.setdefault("auth", False)
             p.setdefault("username", "")
             p.setdefault("password", "")
+        d.setdefault("bypass_sites", ["journal.top-academy.ru", "top-academy.ru"])
+        d.setdefault("traffic", {"baseline_rx": 0, "baseline_tx": 0,
+                                 "session_rx": 0, "session_tx": 0})
+        d.setdefault("overlay", {}).setdefault("show_traffic", True)
+        d.setdefault("overlay", {}).setdefault("show_profile", True)
         return d
     return DEFAULT_CONFIG.copy()
 
@@ -322,6 +336,7 @@ class App(tk.Tk):
         self._ping_color  = self.MUTED
         self._ping_running = True
         self._hotkey_registered = False
+        self._traffic_active = False
 
         self._editing_profile_idx = None
         self._pass_visible = False
@@ -560,8 +575,13 @@ class App(tk.Tk):
                                   fg=self.MUTED, bg=self.BG)
         self._test_lbl.pack(pady=(4, 0))
 
+        # ── Traffic button ──
+        tr_row = tk.Frame(t, bg=self.BG); tr_row.pack(fill="x", padx=20, pady=(10, 0))
+        self._btn(tr_row, "📊  Статистика трафика", self._show_traffic,
+                  bg=self.CARD, fg=self.GREEN_LT, font_size=9, pady=9).pack(fill="x")
+
         # ── Hotkey hint ──
-        hk_txt = f"⌨  Горячая клавиша: {self.cfg.get('hotkey','ctrl+shift+p').upper()}"
+        hk_txt = self._hotkey_hint_text()
         hk_frame = tk.Frame(t, bg=self.CARD, highlightthickness=1,
                             highlightbackground=self.BORDER)
         hk_frame.pack(fill="x", padx=20, pady=(10, 0))
@@ -649,6 +669,99 @@ class App(tk.Tk):
         else:
             import webbrowser
             webbrowser.open(url)
+
+    # ── Bypass helpers ─────────────────────────────────────────────────────────
+    def _reload_bypass(self):
+        self._bypass_lb.delete(0, tk.END)
+        for s in self.cfg.get("bypass_sites", []):
+            self._bypass_lb.insert(tk.END, s)
+
+    def _on_bypass_select(self, _=None):
+        pass
+
+    def _add_bypass(self):
+        site = self._bypass_var.get().strip()
+        if not site:
+            return
+        sites = self.cfg.setdefault("bypass_sites", [])
+        if site not in sites:
+            sites.append(site)
+        save_config(self.cfg)
+        self._reload_bypass()
+        self._bypass_var.set("")
+
+    def _del_bypass(self):
+        sel = self._bypass_lb.curselection()
+        if not sel:
+            return
+        i = sel[0]
+        sites = self.cfg.get("bypass_sites", [])
+        if 0 <= i < len(sites):
+            sites.pop(i)
+            save_config(self.cfg)
+            self._reload_bypass()
+
+    # ── Traffic tracking ──────────────────────────────────────────────────────
+    def _get_net_io(self):
+        if not HAS_PSUTIL:
+            return None, None
+        try:
+            counters = psutil.net_io_counters()
+            return counters.bytes_recv, counters.bytes_sent
+        except:
+            return None, None
+
+    def _start_traffic_tracking(self):
+        rx, tx = self._get_net_io()
+        if rx is not None:
+            self.cfg["traffic"]["baseline_rx"] = rx
+            self.cfg["traffic"]["baseline_tx"] = tx
+            self.cfg["traffic"]["session_rx"] = 0
+            self.cfg["traffic"]["session_tx"] = 0
+            self._traffic_active = True
+            self._update_traffic()
+
+    def _stop_traffic_tracking(self):
+        self._traffic_active = False
+
+    def _update_traffic(self):
+        if not self._traffic_active or not HAS_PSUTIL:
+            return
+        rx, tx = self._get_net_io()
+        if rx is not None:
+            bl = self.cfg["traffic"]
+            self.cfg["traffic"]["session_rx"] = max(0, rx - bl["baseline_rx"])
+            self.cfg["traffic"]["session_tx"] = max(0, tx - bl["baseline_tx"])
+        if self._overlay:
+            self._sync_overlay_traffic()
+        self.after(3000, self._update_traffic)
+
+    def _format_bytes(self, b):
+        if b < 1024:
+            return f"{b} B"
+        elif b < 1024**2:
+            return f"{b/1024:.1f} KB"
+        elif b < 1024**3:
+            return f"{b/1024**2:.1f} MB"
+        else:
+            return f"{b/1024**3:.2f} GB"
+
+    def _show_traffic(self):
+        if not HAS_PSUTIL:
+            messagebox.showinfo("Статистика",
+                "Установите psutil для отслеживания трафика:\npip install psutil")
+            return
+        t = self.cfg["traffic"]
+        rx = t.get("session_rx", 0)
+        tx = t.get("session_tx", 0)
+        msg = (
+            f"Получено: {self._format_bytes(rx)}\n"
+            f"Отправлено: {self._format_bytes(tx)}\n"
+            f"Всего: {self._format_bytes(rx + tx)}"
+        )
+        p = self._active_profile()
+        pname = p.get("name", "—") if p else "—"
+        messagebox.showinfo(f"📊 Статистика сессии — {pname}", msg)
 
     # ── PROFILES TAB ─────────────────────────────────────────────────────────
     def _build_profiles_tab(self):
@@ -827,12 +940,16 @@ class App(tk.Tk):
         self._ov_show_ping   = tk.BooleanVar(value=ov_cfg.get("show_ping", True))
         self._ov_show_status = tk.BooleanVar(value=ov_cfg.get("show_status", True))
         self._ov_show_server = tk.BooleanVar(value=ov_cfg.get("show_server", False))
+        self._ov_show_traffic = tk.BooleanVar(value=ov_cfg.get("show_traffic", True))
+        self._ov_show_profile = tk.BooleanVar(value=ov_cfg.get("show_profile", True))
         self._ov_opacity     = tk.DoubleVar(value=ov_cfg.get("opacity", 0.82))
 
         checks = [
             ("Показывать статус", self._ov_show_status),
             ("Показывать пинг",   self._ov_show_ping),
             ("Показывать сервер", self._ov_show_server),
+            ("Показывать профиль", self._ov_show_profile),
+            ("Показывать трафик", self._ov_show_traffic),
         ]
         for text, var in checks:
             tk.Checkbutton(of, text=text, variable=var,
@@ -851,6 +968,38 @@ class App(tk.Tk):
 
         self._btn(of, "Сохранить настройки виджета", self._save_overlay_settings,
                   bg=self.ACCENT, fg="#0d1117", pady=6).pack(fill="x", pady=(10, 0))
+
+        # Bypass list
+        bf = self._card(t, pady_top=10)
+        tk.Label(bf, text="СПИСОК ОБХОДА ПРОКСИ", font=("Segoe UI", 7, "bold"),
+                 fg=self.MUTED, bg=self.CARD).pack(anchor="w")
+        tk.Label(bf, text="Сайты из этого списка открываются напрямую, без прокси.",
+                 font=("Segoe UI", 8), fg=self.MUTED, bg=self.CARD,
+                 justify="left").pack(anchor="w", pady=(4, 6))
+
+        bypass_frame = tk.Frame(bf, bg=self.CARD)
+        bypass_frame.pack(fill="x")
+        self._bypass_lb = tk.Listbox(bypass_frame, font=("Consolas", 9),
+                                      bg=self.ENTRY, fg=self.TEXT,
+                                      selectbackground=self.ACCENT,
+                                      relief="flat", bd=0, height=4,
+                                      highlightthickness=1,
+                                      highlightbackground=self.BORDER)
+        self._bypass_lb.pack(fill="x")
+        self._bypass_lb.bind("<<ListboxSelect>>", self._on_bypass_select)
+        self._reload_bypass()
+
+        bypass_row = tk.Frame(bf, bg=self.CARD)
+        bypass_row.pack(fill="x", pady=(6, 0))
+        self._bypass_var = tk.StringVar()
+        self._entry(bypass_row, self._bypass_var).pack(side="left", fill="x", expand=True, ipady=4)
+        self._btn(bypass_row, "+", self._add_bypass,
+                  bg=self.GREEN, fg="#fff", pady=4).pack(side="left", padx=(6, 0))
+        self._btn(bypass_row, "✕", self._del_bypass,
+                  bg=self.RED, fg="#fff", pady=4).pack(side="left", padx=(6, 0))
+
+        tk.Label(bf, text="Введите домен и нажмите +",
+                 font=("Segoe UI", 7), fg=self.MUTED, bg=self.CARD).pack(anchor="w", pady=(4, 0))
 
         # Window always on top
         wf = self._card(t, pady_top=10)
@@ -1125,7 +1274,12 @@ class App(tk.Tk):
             return
         enabled, _ = get_proxy_state()
         ptype = p.get("proxy_type", "HTTP")
-        set_proxy(not enabled, f"{host}:{port}", ptype)
+        new_state = not enabled
+        set_proxy(new_state, f"{host}:{port}", ptype, self.cfg.get("bypass_sites"))
+        if new_state:
+            self._start_traffic_tracking()
+        else:
+            self._stop_traffic_tracking()
         self._refresh_status()
         self._sync_tray()
 
@@ -1172,6 +1326,14 @@ class App(tk.Tk):
         threading.Thread(target=_run, daemon=True).start()
 
     # ── Hotkey ───────────────────────────────────────────────────────────────
+    def _hotkey_hint_text(self):
+        hk = self.cfg.get("hotkey", "ctrl+shift+p").upper()
+        txt = f"⌨ {hk} — вкл/выкл"
+        profiles = self.cfg.get("profiles", [])
+        for i, p in enumerate(profiles[:9]):
+            txt += f"  |  {PROXY_HOTKEYS[i].upper()} — {p['name']}"
+        return txt
+
     def _register_hotkey(self):
         if not HAS_KB: return
         if self._hotkey_registered:
@@ -1180,9 +1342,23 @@ class App(tk.Tk):
         hk = self.cfg.get("hotkey", "ctrl+shift+p")
         try:
             kb.add_hotkey(hk, lambda: self.after(0, self._toggle_proxy))
+            profiles = self.cfg.get("profiles", [])
+            for i, p in enumerate(profiles[:9]):
+                idx = i
+                khk = PROXY_HOTKEYS[i]
+                kb.add_hotkey(khk, lambda idx=idx: self.after(0, self._quick_switch, idx))
             self._hotkey_registered = True
         except Exception as e:
             print(f"Hotkey error: {e}")
+
+    def _quick_switch(self, idx):
+        if idx >= len(self.cfg.get("profiles", [])):
+            return
+        self.cfg["active_profile"] = idx
+        save_config(self.cfg)
+        self._reload_plist()
+        self._update_profile_combo()
+        self._toggle_proxy()
 
     def _apply_hotkey(self):
         hk = self._hk_var.get().strip().lower()
@@ -1190,7 +1366,7 @@ class App(tk.Tk):
         self.cfg["hotkey"] = hk
         save_config(self.cfg)
         self._register_hotkey()
-        self._hotkey_hint.config(text=f"⌨  Горячая клавиша: {hk.upper()}")
+        self._hotkey_hint.config(text=self._hotkey_hint_text())
         messagebox.showinfo("Готово", f"Горячая клавиша установлена:\n{hk.upper()}")
 
     # ── Autostart ────────────────────────────────────────────────────────────
@@ -1207,6 +1383,8 @@ class App(tk.Tk):
             "show_ping":   self._ov_show_ping.get(),
             "show_status": self._ov_show_status.get(),
             "show_server": self._ov_show_server.get(),
+            "show_traffic": self._ov_show_traffic.get(),
+            "show_profile": self._ov_show_profile.get(),
         })
         save_config(self.cfg)
         if self._overlay:
@@ -1225,7 +1403,7 @@ class App(tk.Tk):
         ov.configure(bg=bg)
 
         sw, sh = ov.winfo_screenwidth(), ov.winfo_screenheight()
-        ow, oh = 210, 120
+        ow, oh = 220, 170
         ox = ov_cfg.get("x", -1)
         oy = ov_cfg.get("y", -1)
         if ox < 0 or oy < 0:
@@ -1279,6 +1457,12 @@ class App(tk.Tk):
                                        fg=self.RED_LT, bg=bg)
             self._ov_status.pack(side="left", padx=(5,0))
 
+        if ov_cfg.get("show_profile", True):
+            self._ov_profile = tk.Label(border, text="",
+                                        font=("Courier New", 8),
+                                        fg=self.PURPLE, bg=bg)
+            self._ov_profile.pack(pady=(2,0))
+
         if ov_cfg.get("show_server", False):
             self._ov_server = tk.Label(border, text="",
                                        font=("Courier New", 7), fg="#64748b", bg=bg)
@@ -1292,6 +1476,19 @@ class App(tk.Tk):
                                      font=("Courier New", 9, "bold"),
                                      fg=self._ping_color, bg=bg)
             self._ov_ping.pack(side="left", padx=(6,0))
+
+        if ov_cfg.get("show_traffic", True) and HAS_PSUTIL:
+            tf = tk.Frame(border, bg=bg); tf.pack(pady=(4,0))
+            tk.Label(tf, text="▼", font=("Courier New", 7),
+                     fg=self.YELLOW, bg=bg).pack(side="left")
+            self._ov_rx = tk.Label(tf, text="0 B", font=("Courier New", 8),
+                                   fg=self.GREEN_LT, bg=bg)
+            self._ov_rx.pack(side="left", padx=(4,0))
+            tk.Label(tf, text="▲", font=("Courier New", 7),
+                     fg=self.ACCENT, bg=bg).pack(side="left", padx=(8,0))
+            self._ov_tx = tk.Label(tf, text="0 B", font=("Courier New", 8),
+                                   fg=self.GREEN_LT, bg=bg)
+            self._ov_tx.pack(side="left", padx=(4,0))
 
         self._overlay = ov
         self._sync_overlay_status()
@@ -1311,8 +1508,25 @@ class App(tk.Tk):
                 t = "ВКЛЮЧЁН" if enabled else "ОТКЛЮЧЁН"
                 c = self.GREEN_LT if enabled else self.RED_LT
                 self._ov_status.config(text=t, fg=c)
+            if hasattr(self, "_ov_profile") and ov_cfg.get("show_profile"):
+                p = self._active_profile()
+                pname = p.get("name", "—") if p else "—"
+                self._ov_profile.config(text=f"◈ {pname}")
             if hasattr(self, "_ov_server") and ov_cfg.get("show_server"):
                 self._ov_server.config(text=server if enabled else "")
+        except: pass
+        self._sync_overlay_traffic()
+
+    def _sync_overlay_traffic(self):
+        if not self._overlay or not HAS_PSUTIL:
+            return
+        try:
+            if hasattr(self, "_ov_rx"):
+                rx = self.cfg["traffic"].get("session_rx", 0)
+                self._ov_rx.config(text=self._format_bytes(rx))
+            if hasattr(self, "_ov_tx"):
+                tx = self.cfg["traffic"].get("session_tx", 0)
+                self._ov_tx.config(text=self._format_bytes(tx))
         except: pass
 
     def _schedule_overlay_refresh(self):
