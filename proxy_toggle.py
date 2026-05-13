@@ -451,9 +451,16 @@ class App(tk.Tk):
         def _on_canvas(e): canvas.itemconfig(win_id, width=e.width)
         t.bind("<Configure>", _on_frame)
         canvas.bind("<Configure>", _on_canvas)
-        def _on_mw(e): canvas.yview_scroll(-1 if e.delta>0 else 1, "units")
-        canvas.bind("<MouseWheel>", _on_mw)
-        t.bind("<MouseWheel>", _on_mw)
+        def _on_mw(e):
+            canvas.yview_scroll(-1 if e.delta>0 else 1, "units")
+            return "break"
+        def _bind_mw(w):
+            w.bind("<MouseWheel>", _on_mw, "+")
+            w.bind("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"), "+")
+            w.bind("<Button-5>", lambda e: canvas.yview_scroll(1, "units"), "+")
+            for c in w.winfo_children():
+                _bind_mw(c)
+        _bind_mw(t)
 
         # ── Status card ──
         s = self._card(t, pady_top=14)
