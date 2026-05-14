@@ -833,23 +833,44 @@ class App(tk.Tk):
             self._rebuild_shortcuts()
 
     def _open_noproxy(self, url):
-        import subprocess, glob
-        candidates = [
-            r"C:\Users\%s\AppData\Local\Yandex\YandexBrowser\Application\browser.exe" % os.environ.get("USERNAME",""),
-            r"C:\Program Files\Yandex\YandexBrowser\Application\browser.exe",
-            r"C:\Program Files (x86)\Yandex\YandexBrowser\Application\browser.exe",
-        ]
-        browser = None
-        for c in candidates:
-            if os.path.exists(c):
-                browser = c
-                break
+        import subprocess, webbrowser
+        browser = self._find_browser()
         if browser:
             subprocess.Popen([browser, "--no-proxy-server",
-                              "--new-window", url])
+                              "--no-first-run", "--new-window", url])
         else:
-            import webbrowser
             webbrowser.open(url)
+
+    def _find_browser(self):
+        candidates = []
+        try:
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")
+            progid, _ = winreg.QueryValueEx(key, "Progid")
+            winreg.CloseKey(key)
+            key2 = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT,
+                rf"{progid}\shell\open\command")
+            cmd, _ = winreg.QueryValueEx(key2, "")
+            winreg.CloseKey(key2)
+            cmd = cmd.strip('"').split('"')[0] if '"' in cmd else cmd.split()[0]
+            if os.path.exists(cmd):
+                candidates.append(cmd)
+        except:
+            pass
+        for base in [
+            os.environ.get("LOCALAPPDATA", "") + r"\Yandex\YandexBrowser\Application\browser.exe",
+            os.environ.get("LOCALAPPDATA", "") + r"\Google\Chrome\Application\chrome.exe",
+            os.environ.get("PROGRAMFILES", "") + r"\Google\Chrome\Application\chrome.exe",
+            os.environ.get("PROGRAMFILES(X86)", "") + r"\Google\Chrome\Application\chrome.exe",
+            os.environ.get("LOCALAPPDATA", "") + r"\Microsoft\Edge\Application\msedge.exe",
+            os.environ.get("PROGRAMFILES", "") + r"\Microsoft\Edge\Application\msedge.exe",
+            os.environ.get("LOCALAPPDATA", "") + r"\BraveSoftware\Brave-Browser\Application\brave.exe",
+            os.environ.get("PROGRAMFILES", "") + r"\Mozilla Firefox\firefox.exe",
+            os.environ.get("PROGRAMFILES(X86)", "") + r"\Mozilla Firefox\firefox.exe",
+        ]:
+            if base and os.path.exists(base):
+                candidates.append(base)
+        return candidates[0] if candidates else None
 
     # ── Bypass helpers ─────────────────────────────────────────────────────────
     def _reload_bypass(self):
@@ -1660,17 +1681,17 @@ def parse_proxy_string(s):
         return None
     scheme = "HTTP"
     user, pwd, host, port = "", "", "", ""
-    rest = s
-    if "://" in rest:
-        parts = rest.split("://", 1)
-        scheme_raw = parts[0].lower()
-        if scheme_raw in ("socks5", "socks"):
+    if "://" in s:
+        proto, rest = s.split("://", 1)
+        proto = proto.lower()
+        if proto in ("socks5", "socks"):
             scheme = "SOCKS5"
-        elif scheme_raw == "https":
+        elif proto == "https":
             scheme = "HTTPS"
         else:
             scheme = "HTTP"
-        rest = parts[1]
+    else:
+        rest = s
     if "@" in rest:
         userinfo, rest = rest.rsplit("@", 1)
         if ":" in userinfo:
@@ -1678,7 +1699,26 @@ def parse_proxy_string(s):
         else:
             user = userinfo
     if ":" in rest:
-        host, port = rest.rsplit(":", 1)
+        candidate = rest.rsplit(":", 1)
+        try:
+            int(candidate[1])
+            host, port = candidate[0], candidate[1]
+        except ValueError:
+            if rest.count(":") >= 2:
+                parts = rest.split(":")
+                int_indices = [i for i, p in enumerate(parts) if p.isdigit()]
+                if int_indices and int_indices[-1] > 0:
+                    port_idx = int_indices[-1]
+                    host = ":".join(parts[:port_idx])
+                    port = parts[port_idx]
+                    if port_idx + 1 < len(parts):
+                        user = parts[port_idx + 1]
+                    if port_idx + 2 < len(parts):
+                        pwd = parts[port_idx + 2]
+                else:
+                    return None
+            else:
+                return None
     else:
         host = rest
     if not host or not port:
@@ -1687,31 +1727,6 @@ def parse_proxy_string(s):
         int(port)
     except ValueError:
         return None
-    if not user and not pwd and ":" in s and s.count(":") >= 3:
-        parts = s.replace("://", ":").split(":")
-        parts = [p for p in parts if p]
-        candidates = []
-        for i in range(len(parts) - 1):
-            try:
-                int(parts[i])
-            except ValueError:
-                candidates.append(i)
-        if len(candidates) >= 1:
-            host = parts[candidates[-1]]
-            port = parts[candidates[-1] + 1]
-            if candidates[-1] >= 2:
-                scheme_raw = parts[0].lower()
-                if scheme_raw in ("socks5", "socks"):
-                    scheme = "SOCKS5"
-                elif scheme_raw == "https":
-                    scheme = "HTTPS"
-                else:
-                    scheme = "HTTP"
-                user = parts[1] if candidates[-1] >= 2 else ""
-                pwd = parts[2] if candidates[-1] >= 3 else ""
-            elif candidates[-1] == 1 and len(parts) >= 4:
-                user = parts[1]
-                pwd = parts[2] if len(parts) > 3 else ""
     auth = bool(user)
     return {"host": host, "port": port, "username": user, "password": pwd,
             "proxy_type": scheme, "auth": auth}
