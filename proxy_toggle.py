@@ -344,6 +344,63 @@ def detect_system_theme():
     except:
         return "dark"
 
+# ── Proxy string parser ──────────────────────────────────────────────────
+def parse_proxy_string(s):
+    s = s.strip()
+    if not s:
+        return None
+    scheme = "HTTP"
+    user, pwd, host, port = "", "", "", ""
+    if "://" in s:
+        proto, rest = s.split("://", 1)
+        proto = proto.lower()
+        if proto in ("socks5", "socks"):
+            scheme = "SOCKS5"
+        elif proto == "https":
+            scheme = "HTTPS"
+        else:
+            scheme = "HTTP"
+    else:
+        rest = s
+    if "@" in rest:
+        userinfo, rest = rest.rsplit("@", 1)
+        if ":" in userinfo:
+            user, pwd = userinfo.split(":", 1)
+        else:
+            user = userinfo
+    if ":" in rest:
+        candidate = rest.rsplit(":", 1)
+        try:
+            int(candidate[1])
+            host, port = candidate[0], candidate[1]
+        except ValueError:
+            if rest.count(":") >= 2:
+                parts = rest.split(":")
+                int_indices = [i for i, p in enumerate(parts) if p.isdigit()]
+                if int_indices and int_indices[-1] > 0:
+                    port_idx = int_indices[-1]
+                    host = ":".join(parts[:port_idx])
+                    port = parts[port_idx]
+                    if port_idx + 1 < len(parts):
+                        user = parts[port_idx + 1]
+                    if port_idx + 2 < len(parts):
+                        pwd = parts[port_idx + 2]
+                else:
+                    return None
+            else:
+                return None
+    else:
+        host = rest
+    if not host or not port:
+        return None
+    try:
+        int(port)
+    except ValueError:
+        return None
+    auth = bool(user)
+    return {"host": host, "port": port, "username": user, "password": pwd,
+            "proxy_type": scheme, "auth": auth}
+
 # ════════════════════════════════════════════════════════════════════════════
 #  MAIN APP
 # ════════════════════════════════════════════════════════════════════════════
@@ -1674,64 +1731,7 @@ class App(tk.Tk):
                 "Запустите от имени администратора и проверьте, "
                 "что служба Credential Manager запущена.")
 
-    # ── Proxy string parser ──────────────────────────────────────────────────
-def parse_proxy_string(s):
-    s = s.strip()
-    if not s:
-        return None
-    scheme = "HTTP"
-    user, pwd, host, port = "", "", "", ""
-    if "://" in s:
-        proto, rest = s.split("://", 1)
-        proto = proto.lower()
-        if proto in ("socks5", "socks"):
-            scheme = "SOCKS5"
-        elif proto == "https":
-            scheme = "HTTPS"
-        else:
-            scheme = "HTTP"
-    else:
-        rest = s
-    if "@" in rest:
-        userinfo, rest = rest.rsplit("@", 1)
-        if ":" in userinfo:
-            user, pwd = userinfo.split(":", 1)
-        else:
-            user = userinfo
-    if ":" in rest:
-        candidate = rest.rsplit(":", 1)
-        try:
-            int(candidate[1])
-            host, port = candidate[0], candidate[1]
-        except ValueError:
-            if rest.count(":") >= 2:
-                parts = rest.split(":")
-                int_indices = [i for i, p in enumerate(parts) if p.isdigit()]
-                if int_indices and int_indices[-1] > 0:
-                    port_idx = int_indices[-1]
-                    host = ":".join(parts[:port_idx])
-                    port = parts[port_idx]
-                    if port_idx + 1 < len(parts):
-                        user = parts[port_idx + 1]
-                    if port_idx + 2 < len(parts):
-                        pwd = parts[port_idx + 2]
-                else:
-                    return None
-            else:
-                return None
-    else:
-        host = rest
-    if not host or not port:
-        return None
-    try:
-        int(port)
-    except ValueError:
-        return None
-    auth = bool(user)
-    return {"host": host, "port": port, "username": user, "password": pwd,
-            "proxy_type": scheme, "auth": auth}
-
-# ── Import / Export ──────────────────────────────────────────────────────
+    # ── Import / Export ──────────────────────────────────────────────────────
     def _export_profiles(self):
         path = filedialog.asksaveasfilename(
             defaultextension=".json",
