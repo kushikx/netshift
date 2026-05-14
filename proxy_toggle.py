@@ -263,8 +263,8 @@ def test_connection(host, port, username, password, proxy_type="HTTP"):
     if proxy_type == "SOCKS5":
         if not HAS_SOCKS:
             return False, "Установите pysocks: pip install pysocks", 0
+        original = socket.socket
         try:
-            import socket
             socks.set_default_proxy(socks.SOCKS5, host, int(port),
                                     username=username or None,
                                     password=password or None)
@@ -273,10 +273,10 @@ def test_connection(host, port, username, password, proxy_type="HTTP"):
             resp = urllib.request.urlopen("http://api.ipify.org", timeout=8)
             ms = int((time.time() - t0) * 1000)
             data = resp.read().decode().strip()
-            socket.socket = socket._socketobject if hasattr(socket, '_socketobject') else socket.socket
+            socket.socket = original
             return True, data, ms
         except Exception as e:
-            socket.socket = socket._socketobject if hasattr(socket, '_socketobject') else socket.socket
+            socket.socket = original
             return False, f"SOCKS5: {str(e)[:50]}", 0
 
     import ssl
@@ -539,14 +539,14 @@ class App(tk.Tk):
         return e
 
     def _bind_entry_copy_paste(self, widget):
-        widget.bind("<Control-c>", lambda e: self._do_copy(widget))
-        widget.bind("<Control-C>", lambda e: self._do_copy(widget))
-        widget.bind("<Control-v>", lambda e: self._do_paste(widget))
-        widget.bind("<Control-V>", lambda e: self._do_paste(widget))
-        widget.bind("<Control-a>", lambda e: self._do_select_all(widget))
-        widget.bind("<Control-A>", lambda e: self._do_select_all(widget))
-        widget.bind("<Control-x>", lambda e: self._do_cut(widget))
-        widget.bind("<Control-X>", lambda e: self._do_cut(widget))
+        widget.bind("<Control-c>", lambda e: self._do_copy(widget) or "break")
+        widget.bind("<Control-C>", lambda e: self._do_copy(widget) or "break")
+        widget.bind("<Control-v>", lambda e: self._do_paste(widget) or "break")
+        widget.bind("<Control-V>", lambda e: self._do_paste(widget) or "break")
+        widget.bind("<Control-a>", lambda e: self._do_select_all(widget) or "break")
+        widget.bind("<Control-A>", lambda e: self._do_select_all(widget) or "break")
+        widget.bind("<Control-x>", lambda e: self._do_cut(widget) or "break")
+        widget.bind("<Control-X>", lambda e: self._do_cut(widget) or "break")
 
     def _do_copy(self, widget):
         try:
@@ -1129,12 +1129,18 @@ class App(tk.Tk):
         # Host
         tk.Label(eg, text="Хост", font=("Segoe UI", 9),
                  fg=self.TEXT, bg=self.CARD).grid(row=2, column=0, sticky="w", pady=3)
-        self._entry(eg, self._pe_host).grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=3)
+        host_entry = self._entry(eg, self._pe_host)
+        host_entry.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=3)
+        host_entry.bind("<Control-v>", lambda e: self._smart_paste_proxy(e, host_entry), "+")
+        host_entry.bind("<Control-V>", lambda e: self._smart_paste_proxy(e, host_entry), "+")
 
         # Port
         tk.Label(eg, text="Порт", font=("Segoe UI", 9),
                  fg=self.TEXT, bg=self.CARD).grid(row=3, column=0, sticky="w", pady=3)
-        self._entry(eg, self._pe_port).grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=3)
+        port_entry = self._entry(eg, self._pe_port)
+        port_entry.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=3)
+        port_entry.bind("<Control-v>", lambda e: self._smart_paste_proxy(e, port_entry), "+")
+        port_entry.bind("<Control-V>", lambda e: self._smart_paste_proxy(e, port_entry), "+")
 
         # Auth checkbox
         self._auth_cb = tk.Checkbutton(eg, text="Требуется авторизация",
@@ -1182,6 +1188,54 @@ class App(tk.Tk):
 
         # Start hidden
         self._auth_frame.grid_remove()
+
+        # ── Proxy string import ──
+        import_frame = tk.Frame(ef, bg=self.CARD)
+        import_frame.pack(fill="x", pady=(10, 0))
+        tk.Label(import_frame, text="ВСТАВИТЬ ПРОКСИ СТРОКОЙ", font=("Segoe UI", 8, "bold"),
+                 fg=self.MUTED, bg=self.CARD).pack(anchor="w")
+        tk.Label(import_frame,
+                 text="Форматы: host:port  |  host:port:login:pass  |  protocol://user:pass@host:port",
+                 font=("Segoe UI", 7), fg=self.MUTED, bg=self.CARD,
+                 wraplength=320, justify="left").pack(anchor="w", pady=(2, 4))
+        ir = tk.Frame(import_frame, bg=self.CARD)
+        ir.pack(fill="x")
+        self._import_proxy_var = tk.StringVar()
+        import_entry = self._entry(ir, self._import_proxy_var)
+        import_entry.pack(side="left", fill="x", expand=True, ipady=4)
+
+        def _fill_from_string():
+            raw = self._import_proxy_var.get()
+            if not raw:
+                try:
+                    raw = self.clipboard_get()
+                except:
+                    pass
+            parsed = parse_proxy_string(raw)
+            if not parsed:
+                self._flash_status("⛔ Не удалось разобрать строку прокси", self.RED_LT, 3000)
+                return
+            self._pe_host.set(parsed["host"])
+            self._pe_port.set(parsed["port"])
+            self._pe_type.set(parsed["proxy_type"])
+            self._pe_auth.set(parsed["auth"])
+            if parsed["auth"]:
+                self._pe_user.set(parsed["username"])
+                self._pe_pass.set(parsed["password"])
+                self._auth_frame.grid()
+            else:
+                self._pe_user.set("")
+                self._pe_pass.set("")
+                self._auth_frame.grid_remove()
+            self._toggle_dns_field()
+            self._flash_status(f"✓ Заполнено: {parsed['proxy_type']} {parsed['host']}:{parsed['port']}",
+                               self.GREEN_LT, 3000)
+
+        self._btn(ir, "Заполнить", _fill_from_string,
+                  bg=self.PURPLE, fg="#fff", pady=4).pack(side="left", padx=(6, 0))
+
+        import_entry.bind("<Control-v>", lambda e: self.after(50, _fill_from_string) or "break")
+        import_entry.bind("<Control-V>", lambda e: self.after(50, _fill_from_string) or "break")
 
         save_row = tk.Frame(ef, bg=self.CARD); save_row.pack(fill="x", pady=(10, 0))
         self._btn(save_row, "💾  Сохранить профиль", self._save_profile,
@@ -1417,6 +1471,8 @@ class App(tk.Tk):
     def _on_plist_select(self, _=None):
         sel = self._plist.curselection()
         if not sel:
+            if self._editing_profile_idx is not None:
+                return
             self._editing_profile_idx = None
             self._edit_indicator.config(text="")
             self._pe_name.set("")
@@ -1528,6 +1584,32 @@ class App(tk.Tk):
         self._update_profile_combo()
         self._on_plist_select()
 
+    def _smart_paste_proxy(self, event, widget):
+        try:
+            raw = self.clipboard_get()
+        except:
+            return
+        parsed = parse_proxy_string(raw)
+        if parsed:
+            self._pe_host.set(parsed["host"])
+            self._pe_port.set(parsed["port"])
+            self._pe_type.set(parsed["proxy_type"])
+            self._pe_auth.set(parsed["auth"])
+            if parsed["auth"]:
+                self._pe_user.set(parsed["username"])
+                self._pe_pass.set(parsed["password"])
+                self._auth_frame.grid()
+            else:
+                self._pe_user.set("")
+                self._pe_pass.set("")
+                self._auth_frame.grid_remove()
+            self._toggle_dns_field()
+            self._flash_status(f"✓ Распознан прокси: {parsed['proxy_type']} {parsed['host']}:{parsed['port']}",
+                               self.GREEN_LT, 3000)
+            return "break"
+        self._do_paste(widget)
+        return "break"
+
     def _copy_proxy_string(self):
         host = self._pe_host.get().strip()
         port = self._pe_port.get().strip()
@@ -1571,7 +1653,70 @@ class App(tk.Tk):
                 "Запустите от имени администратора и проверьте, "
                 "что служба Credential Manager запущена.")
 
-    # ── Import / Export ──────────────────────────────────────────────────────
+    # ── Proxy string parser ──────────────────────────────────────────────────
+def parse_proxy_string(s):
+    s = s.strip()
+    if not s:
+        return None
+    scheme = "HTTP"
+    user, pwd, host, port = "", "", "", ""
+    rest = s
+    if "://" in rest:
+        parts = rest.split("://", 1)
+        scheme_raw = parts[0].lower()
+        if scheme_raw in ("socks5", "socks"):
+            scheme = "SOCKS5"
+        elif scheme_raw == "https":
+            scheme = "HTTPS"
+        else:
+            scheme = "HTTP"
+        rest = parts[1]
+    if "@" in rest:
+        userinfo, rest = rest.rsplit("@", 1)
+        if ":" in userinfo:
+            user, pwd = userinfo.split(":", 1)
+        else:
+            user = userinfo
+    if ":" in rest:
+        host, port = rest.rsplit(":", 1)
+    else:
+        host = rest
+    if not host or not port:
+        return None
+    try:
+        int(port)
+    except ValueError:
+        return None
+    if not user and not pwd and ":" in s and s.count(":") >= 3:
+        parts = s.replace("://", ":").split(":")
+        parts = [p for p in parts if p]
+        candidates = []
+        for i in range(len(parts) - 1):
+            try:
+                int(parts[i])
+            except ValueError:
+                candidates.append(i)
+        if len(candidates) >= 1:
+            host = parts[candidates[-1]]
+            port = parts[candidates[-1] + 1]
+            if candidates[-1] >= 2:
+                scheme_raw = parts[0].lower()
+                if scheme_raw in ("socks5", "socks"):
+                    scheme = "SOCKS5"
+                elif scheme_raw == "https":
+                    scheme = "HTTPS"
+                else:
+                    scheme = "HTTP"
+                user = parts[1] if candidates[-1] >= 2 else ""
+                pwd = parts[2] if candidates[-1] >= 3 else ""
+            elif candidates[-1] == 1 and len(parts) >= 4:
+                user = parts[1]
+                pwd = parts[2] if len(parts) > 3 else ""
+    auth = bool(user)
+    return {"host": host, "port": port, "username": user, "password": pwd,
+            "proxy_type": scheme, "auth": auth}
+
+# ── Import / Export ──────────────────────────────────────────────────────
     def _export_profiles(self):
         path = filedialog.asksaveasfilename(
             defaultextension=".json",
